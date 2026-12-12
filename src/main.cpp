@@ -552,27 +552,9 @@ void webServerTask(void *pvParameters)
             watchdogFeedCounter = 0;
         }
         
-        // Check if webserver should be active:
-        // - Always active in AP mode (required for WiFi configuration)
-        // - Active in main mode only if webserverEnabled setting is true
-        bool isAPMode = boondock_server_isAPModeActive();
-        bool shouldRunWebserver = isAPMode || appSettings.webserverEnabled;
-        
-        if (shouldRunWebserver)
-        {
-            boondock_server_loop();
-            
-            // Adaptive polling: use shorter delay when clients are active, longer when idle
-            bool hasClient = boondock_server_hasClient();
-            TickType_t delay = hasClient ? kActivePollDelay : kIdlePollDelay;
-            
-            vTaskDelay(delay);
-        }
-        else
-        {
-            // Webserver disabled - just feed watchdog and wait
-            vTaskDelay(kIdlePollDelay);
-        }
+        // The web task owns dashboard teardown and AP setup service as well as polling.
+        boondock_server_loop();
+        vTaskDelay(boondock_server_hasClient() ? kActivePollDelay : kIdlePollDelay);
     }
 }
 

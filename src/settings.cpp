@@ -2962,6 +2962,10 @@ bool settings_applyJsonFromServer(const String &json)
         return false;
     }
 
+    // The dashboard switch is a local device setting.
+    doc.remove(JsonKeys::WEBSERVER_ENABLED);
+    doc.remove("webserverEnabled");
+
     if (doc[JsonKeys::MQTT_KEY] == "HIDDEN_FOR_SECURITY") doc.remove(JsonKeys::MQTT_KEY);
     if (doc["mqttKey"] == "HIDDEN_FOR_SECURITY") doc.remove("mqttKey");
 
@@ -3510,6 +3514,29 @@ bool settings_begin()
     return settings_reload();
 }
 
+static bool isWebserverParam(const String &param)
+{
+    return param == "webserverenabled" || param == "webserver" || param == "wse";
+}
+
+static bool setWebserverEnabled(bool enabled)
+{
+    const bool previous = appSettings.webserverEnabled;
+    if (enabled == previous)
+        return true;
+
+    logSettingChange("webserverEnabled", boolToString(previous), boolToString(enabled));
+    appSettings.webserverEnabled = enabled;
+    settings_clearDebounce();
+    if (!settings_save())
+    {
+        appSettings.webserverEnabled = previous;
+        return false;
+    }
+    system_notifySettingsChanged();
+    return true;
+}
+
 String settings_getParam(const String &param)
 {
     String normalizedParam = normalizeParamAlias(param);
@@ -3518,6 +3545,9 @@ String settings_getParam(const String &param)
 
     if (lowerParam == "hostname" || lowerParam == "hn")
         return String(appSettings.hostname);
+
+    if (isWebserverParam(lowerParam))
+        return boolToString(appSettings.webserverEnabled);
 
     if (lowerParam == "mqtt.key" || lowerParam == "mk")
         return String(appSettings.mqttKey[0] ? "[configured]" : "");
@@ -4454,20 +4484,11 @@ bool settings_setParam(const String &param, const String &value)
         return settings_save();
     }
     
-    // Webserver Enabled (supports "webserverenabled", "webserver", "wse" aliases)
-    if (lowerParam == "webserverenabled" || lowerParam == "webserver" || lowerParam == "wse")
+    if (isWebserverParam(lowerParam))
     {
         String v = value;
         v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        bool oldValue = appSettings.webserverEnabled;
-        if (oldValue == newValue)
-        {
-            return true;
-        }
-        logSettingChange("webserverEnabled", boolToString(oldValue), boolToString(newValue));
-        appSettings.webserverEnabled = newValue;
-        return settings_save();
+        return setWebserverEnabled(v == "1" || v == "true" || v == "yes" || v == "on");
     }
 
     setSettingsErrorWithCode(ERR_UNKNOWN_CMD, String("unknown parameter \"") + param + "\"");
@@ -5234,30 +5255,10 @@ void settings_processSerial()
                         break;
                     }
                     
-                    String v = rest;
-                    v.toLowerCase();
-                    bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-                    bool oldValue = appSettings.webserverEnabled;
-                    
-                    if (oldValue == newValue)
-                    {
-                        cliOk("webserverEnabled", newValue ? "true" : "false");
-                        RELEASE_AND_BREAK();
-                        break;
-                    }
-                    
-                    appSettings.webserverEnabled = newValue;
-                    
-                    if (settings_save())
-                    {
-                        cliOk("webserverEnabled", newValue ? "true" : "false");
-                        system_notifySettingsChanged();
-                    }
+                    if (settings_setParam("webserver", rest))
+                        cliOk("webserverEnabled", appSettings.webserverEnabled ? "true" : "false");
                     else
-                    {
-                        appSettings.webserverEnabled = oldValue;
                         cliError(ERR_HW_ERROR, "failed to save settings");
-                    }
                 }
                 else if (cmd == "SETTIME" || cmd == "SET_TIME")
                 {

@@ -99,8 +99,21 @@ namespace
 		return true;
 	}
 
+	void stopMdnsResponder()
+	{
+		if (mdnsResponderRunning)
+			mdns_free();
+		mdnsResponderRunning = false;
+		lastMdnsStartAttemptMs = 0;
+	}
+
 	void maintainMdnsResponder()
 	{
+		if (!appSettings.webserverEnabled || boondock_server_isAPModeActive())
+		{
+			stopMdnsResponder();
+			return;
+		}
 		if (!WiFi.isConnected() || WiFi.status() != WL_CONNECTED)
 		{
 			return;
@@ -1156,9 +1169,7 @@ void network_loop()
 	if (deferredWiFiEvent.lostIp)
 	{
 		deferredWiFiEvent.lostIp = false;
-		mdns_free();
-		mdnsResponderRunning = false;
-		lastMdnsStartAttemptMs = 0;
+		stopMdnsResponder();
 		logEventf("[WiFi] ✗ Lost IP address\n");
 		wifiEmitStaTerminalSimple("wifi_lost_ip", "[WiFi] ✗ Lost IP address");
 	}
@@ -1166,9 +1177,7 @@ void network_loop()
 	if (deferredWiFiEvent.disconnected)
 	{
 		deferredWiFiEvent.disconnected = false;
-		mdns_free();
-		mdnsResponderRunning = false;
-		lastMdnsStartAttemptMs = 0;
+		stopMdnsResponder();
 		int reasonCode = deferredWiFiEvent.disconnectReason;
 
 		// Provide a human-readable description for the disconnect reason
@@ -1279,6 +1288,7 @@ void network_loop()
 
 	if (boondock_server_isAPModeActive())
 	{
+		stopMdnsResponder();
 		firstConnectedInElseMs = 0;
 		return;
 	}
