@@ -4343,8 +4343,12 @@ bool settings_setParam(const String &param, const String &value)
         return settings_save();
     }
 
-    if (parseUploadEndpointParam(lowerParam, "upload.enabled", endpointIndex))
+    constexpr size_t kCustomEndpointIndex = 3;
+    const bool customHostAlias = lowerParam == "upload.usecustomhost";
+    if (customHostAlias || parseUploadEndpointParam(lowerParam, "upload.enabled", endpointIndex))
     {
+        if (customHostAlias)
+            endpointIndex = kCustomEndpointIndex;
         if (endpointIndex >= kApiEndpointCount)
         {
             setSettingsErrorWithCode(ERR_OUT_OF_RANGE, "endpoint index out of range");
@@ -4352,37 +4356,36 @@ bool settings_setParam(const String &param, const String &value)
         }
         String v = value;
         v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        if (appSettings.upload.enabled[endpointIndex] == newValue)
+        const bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
+        bool changed = appSettings.upload.enabled[endpointIndex] != newValue;
+        if (changed)
         {
-            return true;
+            const String key = String("upload.enabled[") + endpointIndex + "]";
+            logSettingChange(key.c_str(), boolToString(appSettings.upload.enabled[endpointIndex]),
+                             boolToString(newValue));
+            appSettings.upload.enabled[endpointIndex] = newValue;
         }
-        String key = String("upload.enabled[") + endpointIndex + "]";
-        logSettingChange(key.c_str(),
-                         boolToString(appSettings.upload.enabled[endpointIndex]),
-                         boolToString(newValue));
-        appSettings.upload.enabled[endpointIndex] = newValue;
+
+        if (endpointIndex == kCustomEndpointIndex && newValue)
+        {
+            for (size_t i = 0; i < kCustomEndpointIndex; ++i)
+            {
+                if (!appSettings.upload.enabled[i])
+                    continue;
+                const String key = String("upload.enabled[") + i + "]";
+                logSettingChange(key.c_str(), "true", "false");
+                appSettings.upload.enabled[i] = false;
+                changed = true;
+            }
+        }
+
+        if (!changed)
+            return true;
         network_invalidateApiEndpoints();
         settings_clearDebounce();
         return settings_save();
     }
 
-    // Custom = slot 3
-    if (lowerParam == "upload.usecustomhost")
-    {
-        String v = value;
-        v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        if (appSettings.upload.enabled[3] == newValue)
-        {
-            return true;
-        }
-        logSettingChange("upload.enabled[3]", boolToString(appSettings.upload.enabled[3]), boolToString(newValue));
-        appSettings.upload.enabled[3] = newValue;
-        network_invalidateApiEndpoints();
-        settings_clearDebounce();
-        return settings_save();
-    }
     if (lowerParam == "upload.customhost")
     {
         String trimmed = value;

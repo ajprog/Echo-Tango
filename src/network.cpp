@@ -2834,8 +2834,6 @@ bool network_pushSettingsToServer(const String &settingsJson)
 		return false;
 	}
 
-	ensureApiEndpoints();
-
 	const String &deviceId = getDeviceId();
 	const String boundary = "----BoondockSettingsBoundary";
 	const String lineBreak = "\r\n";
@@ -2857,19 +2855,16 @@ bool network_pushSettingsToServer(const String &settingsJson)
 
 	bool overallResult = false;
 
-	for (size_t idx = 0; idx < kApiEndpointCount; ++idx)
+	size_t order[kApiEndpointCount];
+	size_t orderCount = 0;
+	getHealthyEndpointIndices(order, kApiEndpointCount, orderCount, false);
+	for (size_t i = 0; i < orderCount; ++i)
 	{
+		const size_t idx = order[i];
 		ApiEndpointState &endpoint = apiEndpointStates[idx];
-		if (!appSettings.upload.enabled[idx] || endpoint.dead || endpoint.host == nullptr || std::strlen(endpoint.host) == 0)
-		{
+		if (endpoint.dead)
 			continue;
-		}
-
-		uint16_t endpointPort = getUploadPort(idx);
-		if (endpointPort == 0)
-		{
-			endpointPort = DEFAULT_API_PORT;
-		}
+		const uint16_t endpointPort = getUploadPort(idx);
 
 		WiFiClient client;
 		const unsigned long attemptStartMs = millis();
@@ -3024,23 +3019,18 @@ bool network_pullSettingsFromServer(String &outSettingsJson)
 		return false;
 	}
 
-	ensureApiEndpoints();
-
 	const String &deviceId = getDeviceId();
 
-	for (size_t idx = 0; idx < kApiEndpointCount; ++idx)
+	size_t order[kApiEndpointCount];
+	size_t orderCount = 0;
+	getHealthyEndpointIndices(order, kApiEndpointCount, orderCount, false);
+	for (size_t i = 0; i < orderCount; ++i)
 	{
+		const size_t idx = order[i];
 		ApiEndpointState &endpoint = apiEndpointStates[idx];
-		if (!appSettings.upload.enabled[idx] || endpoint.dead || endpoint.host == nullptr || std::strlen(endpoint.host) == 0)
-		{
+		if (endpoint.dead)
 			continue;
-		}
-
-		uint16_t endpointPort = getUploadPort(idx);
-		if (endpointPort == 0)
-		{
-			endpointPort = DEFAULT_API_PORT;
-		}
+		const uint16_t endpointPort = getUploadPort(idx);
 
 		WiFiClient client;
 		const unsigned long attemptStartMs = millis();
