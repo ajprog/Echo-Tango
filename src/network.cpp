@@ -295,11 +295,16 @@ namespace
 	StaticSemaphore_t eventQueueMutexStorage;
 	SemaphoreHandle_t eventQueueMutex = nullptr;
 	uint32_t nextEventSequence = 0;
+	// Scratch entries share the queue allocation, not the task stacks.
+	// Producers hold eventQueueMutex; NetworkTask owns the consumer entry.
+	EventQueueEntry *eventProducerScratch = nullptr;
+	EventQueueEntry *eventConsumerScratch = nullptr;
 
 	struct UploadEventBatch
 	{
 		std::unique_ptr<char[], decltype(&heap_caps_free)> json{nullptr, heap_caps_free};
 		size_t bytes = 0;
+		size_t count = 0;
 		uint32_t firstSequence = 0;
 		uint32_t lastSequence = 0;
 	};
@@ -368,6 +373,7 @@ namespace
 		batch.json[0] = '[';
 		batch.json[length++] = ']';
 		batch.bytes = length;
+		batch.count = count;
 		batch.firstSequence = snapshot[0].sequence;
 		batch.lastSequence = snapshot[count - 1].sequence;
 		return batch;
@@ -378,7 +384,7 @@ namespace
 		// Producers may have evicted older entries while the upload ran.
 		// Only remove entries in the transmitted sequence range, including wrap.
 		const uint32_t span = batch.lastSequence - batch.firstSequence;
-		EventQueueEntry entry;
+		EventQueueEntry &entry = *eventConsumerScratch;
 		xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
 		while (xQueuePeek(queue, &entry, 0) == pdTRUE &&
 			   entry.sequence - batch.firstSequence <= span)
@@ -400,8 +406,10 @@ namespace
 		queue = eventQueue.load();
 		if (queue == nullptr)
 		{
-			const size_t bytes = kEventQueueSize * sizeof(EventQueueEntry);
+			const size_t bytes = (kEventQueueSize + 2) * sizeof(EventQueueEntry);
 			auto *storage = static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+			if (storage == nullptr)
+				storage = static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 			if (storage != nullptr)
 			{
 				// The queue is task-only. Its control block stays in internal RAM.
@@ -410,13 +418,13 @@ namespace
 				{
 					heap_caps_free(storage);
 				}
+				else
+				{
+					eventProducerScratch = new (storage + kEventQueueSize * sizeof(EventQueueEntry)) EventQueueEntry{};
+					eventConsumerScratch = new (storage + (kEventQueueSize + 1) * sizeof(EventQueueEntry)) EventQueueEntry{};
+					eventQueueMutex = xSemaphoreCreateMutexStatic(&eventQueueMutexStorage);
+				}
 			}
-			if (queue == nullptr)
-			{
-				queue = xQueueCreate(kEventQueueSize, sizeof(EventQueueEntry));
-			}
-			if (queue != nullptr)
-				eventQueueMutex = xSemaphoreCreateMutexStatic(&eventQueueMutexStorage);
 			eventQueue.store(queue);
 		}
 		eventQueueStarting.clear();
@@ -449,8 +457,9 @@ namespace
 	time_t lastUploadEpoch = 0;			   // Epoch time of the start time of the last file uploaded
 	unsigned long totalUploadCount = 0;	   // Total number of successful uploads
 	unsigned long totalUploadAttempts = 0; // Total number of upload attempts (successful + failed)
-	unsigned long totalEventCount = 0;	   // Total number of events sent
-	time_t lastEventEpoch = 0;			   // Epoch time of the last event sent
+	unsigned long totalEventCount = 0;    // Confirmed standalone and bundled events
+	unsigned long totalBundledEventCount = 0;
+	time_t lastEventEpoch = 0;             // Last confirmed event delivery
 
 	// Simplified endpoint state - tracks failures, dead status, and recovery timing
 	struct ApiEndpointState
@@ -1710,6 +1719,49 @@ static const char *readAudioUploadChunk(sd_bus::SdFile &file, const char *path, 
 	return "sd_read_failed";
 }
 
+// Sample only the upload path. No upload throttling or extra event traffic.
+struct UploadMemoryTrace
+{
+	size_t firstDma = 0;
+	size_t minDma = static_cast<size_t>(-1);
+	size_t minBlock = static_cast<size_t>(-1);
+	size_t minInternal = static_cast<size_t>(-1);
+	size_t lastDma = 0;
+	const char *lowStage = "";
+	unsigned long lastSampleMs = 0;
+
+	void sample(const char *stage, bool force = true)
+	{
+		const unsigned long now = millis();
+		if (!force && now - lastSampleMs < 250) return;
+		lastSampleMs = now;
+		const size_t dma = heap_caps_get_free_size(MALLOC_CAP_DMA);
+		if (minDma == static_cast<size_t>(-1)) firstDma = dma;
+		if (dma < minDma)
+		{
+			minDma = dma;
+			lowStage = stage;
+		}
+		lastDma = dma;
+		minBlock = std::min(minBlock, heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+		minInternal = std::min(minInternal, heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+	}
+
+	void report() const
+	{
+		if (minDma >= 8192 && minBlock >= 2048) return;
+		static bool reported = false;
+		static unsigned long lastReportMs = 0;
+		const unsigned long now = millis();
+		if (reported && now - lastReportMs < 60000) return;
+		reported = true;
+		lastReportMs = now;
+		logLocalWarnf("[UploadMemory] stage=%s dma_start=%zu dma_min=%zu dma_block_min=%zu internal_min=%zu dma_after_close=%zu dma_boot_min=%zu",
+			lowStage, firstDma, minDma, minBlock, minInternal, lastDma,
+			heap_caps_get_minimum_free_size(MALLOC_CAP_DMA));
+	}
+};
+
 bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 {
 	ensureUploadResources();
@@ -1889,8 +1941,11 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 	String closing = lineBreak + "--" + boundary + "--" + lineBreak;
 
+	UploadMemoryTrace memoryTrace;
+	memoryTrace.sample("before_events");
 	const QueueHandle_t queue = eventQueue.load();
 	UploadEventBatch eventBatch = prepareUploadEvents(queue);
+	memoryTrace.sample("after_events");
 	const String eventsHeader = eventBatch.bytes == 0 ? String() : "--" + boundary + lineBreak +
 		"Content-Disposition: form-data; name=\"events\"" + lineBreak + lineBreak;
 
@@ -1990,6 +2045,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		// Use single attempt with 3 second timeout to allow server time to accept connection
 		// Multiple endpoints will be tried, so we don't need retries per endpoint
 		const bool connected = connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, "audio_upload", 1, 3000);
+		memoryTrace.sample("connect");
 		if (!connected)
 		{
 			attemptSuccess = false;
@@ -2080,12 +2136,14 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				}
 				audioBytesWritten += bytesRead;
 				burstBytes += bytesRead;
+				memoryTrace.sample("audio_send", false);
 			}
 
 			if (bodyFailReason == nullptr && !writePart(closing))
 			{
 				bodyFailReason = "tcp_trailer_write_failed";
 			}
+			memoryTrace.sample("body_complete");
 
 			if (bodyFailReason != nullptr)
 			{
@@ -2111,12 +2169,6 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			}
 			else
 			{
-				if (attachEvents)
-				{
-					removeSentUploadEvents(queue, eventBatch);
-					eventBatch = UploadEventBatch{};
-				}
-
 				unsigned long responseStartMs = millis();
 				String response;
 				uint32_t responseLoopCount = 0;
@@ -2219,11 +2271,14 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		}
 
 		const unsigned long responseTimeMs = millis() - attemptStartMs;
+		memoryTrace.sample("response");
 		dropUploadClient(clientPtr);
 		if (!request.isPsramMode)
 		{
 			audioFile.close();
 		}
+		memoryTrace.sample("closed");
+		memoryTrace.report();
 
 		// The same local file feeds every endpoint. Let the queue retry it
 		// without charging this failure to any server or circuit breaker.
@@ -2240,6 +2295,16 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 		if (attemptSuccess)
 		{
+			// Keep the events queued through transport and HTTP validation.
+			// Count the transmitted snapshot, even if producers evicted entries.
+			if (attachEvents)
+			{
+				removeSentUploadEvents(queue, eventBatch);
+				totalEventCount += eventBatch.count;
+				totalBundledEventCount += eventBatch.count;
+				time(&lastEventEpoch);
+				eventBatch = UploadEventBatch{};
+			}
 			g_cloudPathAudioStalls = 0;
 			endpoint.failureCount = 0;
 			// Reset dead flag on successful upload - connectivity restored
@@ -3890,54 +3955,45 @@ void sendEvent(const String &type, const String &message, JsonObject *settings)
 		return;
 	}
 
-	EventQueueEntry entry = {};
+	String settingsStr;
+	if (settings != nullptr)
+		serializeJson(*settings, settingsStr);
+
+	// Hold the producer lock until the queue has copied the scratch entry.
 	xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
+	EventQueueEntry &entry = *eventProducerScratch;
 	if (uxQueueSpacesAvailable(queue) == 0 && xQueueReceive(queue, &entry, 0) == pdTRUE)
 	{
 #if defined(ECHO)
 		g_eventDroppedQueueFull.fetch_add(1, std::memory_order_relaxed);
 #endif
-		entry = {};
 	}
-	xSemaphoreGive(eventQueueMutex);
+	std::memset(&entry, 0, sizeof(entry));
 	strncpy(entry.eventType, type.c_str(), sizeof(entry.eventType) - 1);
-	entry.eventType[sizeof(entry.eventType) - 1] = '\0';
-
 	strncpy(entry.eventMessage, message.c_str(), sizeof(entry.eventMessage) - 1);
-	entry.eventMessage[sizeof(entry.eventMessage) - 1] = '\0';
-
 	if (settings != nullptr)
 	{
-		String settingsStr;
-		serializeJson(*settings, settingsStr);
 		strncpy(entry.settingsJson, settingsStr.c_str(), sizeof(entry.settingsJson) - 1);
-		entry.settingsJson[sizeof(entry.settingsJson) - 1] = '\0';
 		entry.hasSettings = true;
 	}
-	else
-	{
-		entry.hasSettings = false;
-		entry.settingsJson[0] = '\0';
-	}
-
-	xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
 	entry.sequence = nextEventSequence++;
 	const bool queued = xQueueSend(queue, &entry, 0) == pdTRUE;
 	xSemaphoreGive(eventQueueMutex);
+	// Do not access the shared producer entry after releasing the mutex.
 	if (!queued)
 	{
 #if defined(ECHO)
 		g_eventDroppedQueueFull.fetch_add(1, std::memory_order_relaxed);
 #endif
 #if EVENT_DEBUG_LOGS
-		EVENT_DEBUG_LOGF("[EventDebug] Queue full, dropped event: type=%s", entry.eventType);
+		EVENT_DEBUG_LOGF("[EventDebug] Queue full, dropped event: type=%s", type.c_str());
 #endif
 	}
 #if EVENT_DEBUG_LOGS
 	else
 	{
 		EVENT_DEBUG_LOGF("[EventDebug] Queued event: type=%s (queued=%u)",
-				 entry.eventType, static_cast<unsigned>(uxQueueMessagesWaiting(queue)));
+				 type.c_str(), static_cast<unsigned>(uxQueueMessagesWaiting(queue)));
 	}
 #endif
 }
@@ -4239,7 +4295,7 @@ void network_drainEvents()
 
 	while (eventConnectionReady())
 	{
-		EventQueueEntry entry;
+		EventQueueEntry &entry = *eventConsumerScratch;
 		xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
 		const bool pending = xQueuePeek(queue, &entry, 0) == pdTRUE;
 		xSemaphoreGive(eventQueueMutex);
@@ -4331,6 +4387,11 @@ float network_getOverallUploadSuccessRate()
 unsigned long network_getTotalEventCount()
 {
 	return totalEventCount;
+}
+
+unsigned long network_getTotalBundledEventCount()
+{
+	return totalBundledEventCount;
 }
 
 time_t network_getLastEventEpoch()

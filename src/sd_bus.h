@@ -51,6 +51,13 @@ namespace sd_bus
         int errorNumber;
     };
 
+    // Optional per-caller measurements; never log while holding the SD bus.
+    struct IoTiming
+    {
+        uint32_t maxWaitMs = 0;
+        uint32_t maxIoMs = 0;
+    };
+
     class SdFile : public Stream
     {
     public:
@@ -66,8 +73,10 @@ namespace sd_bus
         int read() override;
         int peek() override;
         void flush() override;
+        void flush(IoTiming *timing);
         size_t write(uint8_t c) override;
         size_t write(const uint8_t *buf, size_t size) override;
+        size_t write(const uint8_t *buf, size_t size, IoTiming *timing);
 
         size_t read(uint8_t *buf, size_t size);
         ReadResult readAt(uint32_t offset, uint8_t *buf, size_t size,
@@ -78,6 +87,8 @@ namespace sd_bus
         bool isDirectory();
         const char *name();
         SdFile openNextFile(const char *mode = FILE_READ);
+        // Enumerate SD directory metadata without opening the child file.
+        String getNextFileName(bool *isDir);
 
     private:
         File file_;

@@ -588,6 +588,33 @@ static void logSettingChange(const char *key, const String &oldValue, const Stri
     sendSettingChangeEvent(key, oldValue, newValue, sensitive);
 }
 
+// Change one flag without changing the other endpoint flags.
+static bool setUploadEndpointEnabled(size_t index, bool enabled)
+{
+    if (appSettings.upload.enabled[index] == enabled)
+        return false;
+
+    const String key = String("upload.enabled[") + index + "]";
+    logSettingChange(key.c_str(), boolToString(appSettings.upload.enabled[index]),
+                     boolToString(enabled));
+    appSettings.upload.enabled[index] = enabled;
+    return true;
+}
+
+static constexpr size_t kCustomEndpointIndex = 3;
+
+// Custom mode and cloud mode are mutually exclusive when explicitly selected.
+static bool setCustomUploadMode(bool enabled)
+{
+    bool changed = setUploadEndpointEnabled(kCustomEndpointIndex, enabled);
+    for (size_t i = 0; i < kCustomEndpointIndex; ++i)
+    {
+        if (setUploadEndpointEnabled(i, !enabled))
+            changed = true;
+    }
+    return changed;
+}
+
 static void assignStringField(const char *&target, const char *value)
 {
     char *copy = strdup(value ? value : "");
@@ -1914,38 +1941,19 @@ static bool jsonToAppSettings(const JsonObject &root)
                 {
                     break;
                 }
-                bool newValue = v.as<bool>();
-                if (appSettings.upload.enabled[idx] != newValue)
-                {
-                    String key = String("upload.enabled[") + idx + "]";
-                    logSettingChange(key.c_str(),
-                                     boolToString(appSettings.upload.enabled[idx]),
-                                     boolToString(newValue));
-                    appSettings.upload.enabled[idx] = newValue;
+                if (setUploadEndpointEnabled(idx, v.as<bool>()))
                     uploadSettingsChanged = true;
-                }
                 ++idx;
             }
         }
-        else
-        {
-            // Backward compatibility: regions 0,1,2 enabled; Custom (slot 3) disabled
-            for (size_t i = 0; i < kApiEndpointCount; ++i)
-            {
-                appSettings.upload.enabled[i] = (i < 3);
-            }
-        }
+        // Explicit arrays restore individual flags. Omitted flags retain their current values.
 
-        // Migration / backward compat: map old useCustomHost/customHost/customPort to slot 3 (Custom)
+        // Legacy mode selector takes precedence over an explicit array when both are supplied.
         if (upload.containsKey(JsonKeys::USE_CUSTOM_HOST) || upload.containsKey("useCustomHost"))
         {
             bool newVal = upload.containsKey(JsonKeys::USE_CUSTOM_HOST) ? upload[JsonKeys::USE_CUSTOM_HOST].as<bool>() : upload["useCustomHost"].as<bool>();
-            if (appSettings.upload.enabled[3] != newVal)
-            {
-                logSettingChange("upload.enabled[3]", boolToString(appSettings.upload.enabled[3]), boolToString(newVal));
-                appSettings.upload.enabled[3] = newVal;
+            if (setCustomUploadMode(newVal))
                 uploadSettingsChanged = true;
-            }
         }
         if (upload.containsKey(JsonKeys::CUSTOM_HOST) || upload.containsKey("customHost"))
         {
@@ -4333,7 +4341,6 @@ bool settings_setParam(const String &param, const String &value)
         return settings_save();
     }
 
-    constexpr size_t kCustomEndpointIndex = 3;
     const bool customHostAlias = lowerParam == "upload.usecustomhost";
     if (customHostAlias || parseUploadEndpointParam(lowerParam, "upload.enabled", endpointIndex))
     {
@@ -4347,27 +4354,9 @@ bool settings_setParam(const String &param, const String &value)
         String v = value;
         v.toLowerCase();
         const bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        bool changed = appSettings.upload.enabled[endpointIndex] != newValue;
-        if (changed)
-        {
-            const String key = String("upload.enabled[") + endpointIndex + "]";
-            logSettingChange(key.c_str(), boolToString(appSettings.upload.enabled[endpointIndex]),
-                             boolToString(newValue));
-            appSettings.upload.enabled[endpointIndex] = newValue;
-        }
-
-        if (endpointIndex == kCustomEndpointIndex && newValue)
-        {
-            for (size_t i = 0; i < kCustomEndpointIndex; ++i)
-            {
-                if (!appSettings.upload.enabled[i])
-                    continue;
-                const String key = String("upload.enabled[") + i + "]";
-                logSettingChange(key.c_str(), "true", "false");
-                appSettings.upload.enabled[i] = false;
-                changed = true;
-            }
-        }
+        const bool changed = endpointIndex == kCustomEndpointIndex
+            ? setCustomUploadMode(newValue)
+            : setUploadEndpointEnabled(endpointIndex, newValue);
 
         if (!changed)
             return true;
@@ -5467,8 +5456,7 @@ void settings_processSerial()
                     DynamicJsonDocument doc(4096); // Increased size for comprehensive data
                     
                     // Storage information
-                    StorageMode mode = getStorageMode();
-                    doc["storage"] = (mode == StorageMode::SD_CARD) ? "SD" : "PS";
+                    doc["storage"] = isRecordingModeSdCard() ? "SD" : "PS";
                     bool sdAvailable = isStorageModeSdCard(); // Use cached value, don't call ensureStorage() which can block
                     doc["sd"] = sdAvailable;
                     
@@ -5648,6 +5636,7 @@ void settings_processSerial()
                     
                     // Event and upload counts
                     apiObj["Events"] = static_cast<int64_t>(network_getTotalEventCount());
+                    apiObj["BundledEvents"] = static_cast<int64_t>(network_getTotalBundledEventCount());
                     apiObj["Uploads"] = static_cast<int64_t>(network_getTotalUploadCount());
                     
                     // Configuration summary (compact format)

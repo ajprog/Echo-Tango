@@ -1,4 +1,5 @@
 #include "main.h"
+#include "boondock_build_identity.h"
 
 #include <ArduinoJson.h>
 #include <SD_MMC.h>
@@ -322,6 +323,17 @@ namespace
     }
 }
 
+static void addBuildIdentity(JsonObject doc)
+{
+    doc["fwGit"] = BOONDOCK_BUILD_COMMIT;
+#if BOONDOCK_BUILD_DIRTY < 0
+    doc["fwDirty"] = nullptr;
+#else
+    doc["fwDirty"] = BOONDOCK_BUILD_DIRTY != 0;
+#endif
+    doc["fwBuilt"] = BOONDOCK_BUILD_UTC;
+}
+
 void sendConfigMessage(bool mutexAlreadyHeld)
 {
     // First message: Recorder settings
@@ -358,6 +370,7 @@ void sendConfigMessage(bool mutexAlreadyHeld)
     generalDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
     generalDoc["ty"] = "config";
     generalDoc["fw"] = FIRMWARE;
+    addBuildIdentity(generalDoc.as<JsonObject>());
     
     if (appSettings.wifi[0].ssid && strlen(appSettings.wifi[0].ssid) > 0)
     {
@@ -454,7 +467,7 @@ void sendHealthMessage(bool mutexAlreadyHeld)
     systemDoc["ty"] = "health";
     
     // Storage info
-    systemDoc["st"] = "SD";
+    systemDoc["st"] = isRecordingModeSdCard() ? "SD" : "PSRAM";
     systemDoc["sd"] = isStorageModeSdCard();
     
     // Memory info
@@ -757,6 +770,10 @@ void setup()
 {
     Serial.begin(115200);
     
+    delay(200);
+    Serial.println("[DIAGNOSTIC] Entered setup()");
+    Serial.flush();
+
     // Initialize task watchdog timer (30 second timeout, panic on timeout)
     esp_err_t wdtResult = esp_task_wdt_init(30, true);
     if (wdtResult != ESP_OK)
@@ -844,7 +861,7 @@ void setup()
     // Always send INIT message in JSON format with reboot reason in message text
     const esp_reset_reason_t reason = esp_reset_reason();
     const char* reasonStr = resetReasonToString(reason);
-    StaticJsonDocument<256> initDoc;
+    StaticJsonDocument<512> initDoc;
     initDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
     initDoc["ty"] = "log";
     initDoc["lv"] = "info";
@@ -855,6 +872,8 @@ void setup()
     initMsg += ")";
     initDoc["ms"] = initMsg;
     initDoc["rr"] = reasonStr;
+    initDoc["fw"] = FIRMWARE;
+    addBuildIdentity(initDoc.as<JsonObject>());
     initDoc["mc"] = getDeviceId();
     initDoc["si"] = getSessionId();
     String initOutput;
@@ -865,21 +884,45 @@ void setup()
 
     startAudioCodec();
         
-    if (storage_begin())
+    Serial.println("[DIAGNOSTIC] BEGIN storage_begin");
+    Serial.flush();
+    const bool storageReady = storage_begin();
+    Serial.printf("[DIAGNOSTIC] END storage_begin result=%d sd=%d\n",
+                  storageReady, isStorageModeSdCard());
+    Serial.flush();
+    if (storageReady)
     {
         if (isStorageModeSdCard())
+        {
+            Serial.println("[DIAGNOSTIC] BEGIN sdFirmwareUpdateAtBoot");
+            Serial.flush();
             sdFirmwareUpdateAtBoot();
+            Serial.println("[DIAGNOSTIC] END sdFirmwareUpdateAtBoot");
+            Serial.flush();
+        }
 
         //Initialize in-memory queue PSRAM even if SD card is available.
+        Serial.println("[DIAGNOSTIC] BEGIN psramQueue_begin");
+        Serial.flush();
         psramQueue_begin();
+        Serial.println("[DIAGNOSTIC] END psramQueue_begin");
+        Serial.flush();
 
         // Initialize filesystem-based queue
+        Serial.println("[DIAGNOSTIC] BEGIN uploadQueue_begin");
+        Serial.flush();
         uploadQueue_begin();
+        Serial.println("[DIAGNOSTIC] END uploadQueue_begin");
+        Serial.flush();
         
         // Clean up one .tmp file in SD card mode (move to /trash)
         // Remaining files will be cleaned up by overnight maintenance
         if (isStorageModeSdCard()) {
+            Serial.println("[DIAGNOSTIC] BEGIN uploadQueue_cleanupOneTempFile");
+            Serial.flush();
             uploadQueue_cleanupOneTempFile();
+            Serial.println("[DIAGNOSTIC] END uploadQueue_cleanupOneTempFile");
+            Serial.flush();
         }
     }
     else

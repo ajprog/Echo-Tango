@@ -58,6 +58,18 @@ namespace
     unsigned long sdRecordingLastFlushMs = 0;
     size_t sdRecordingBytesSinceFlush = 0;
 
+    // RecordTask-owned per-clip diagnostics; no extra capture-loop logging.
+    struct CaptureTiming
+    {
+        uint32_t lastReadMs = 0;
+        uint32_t maxGapMs = 0;
+        uint32_t maxReadMs = 0;
+        uint32_t emptyReads = 0;
+        sd_bus::IoTiming write;
+        sd_bus::IoTiming flush;
+    };
+    CaptureTiming captureTiming;
+
     // Live audio streaming callback
     LiveAudioCallback liveAudioCallback = nullptr;
     std::atomic<bool> liveAudioFeedEnabled{false};
@@ -1053,7 +1065,7 @@ namespace
             return;
         }
 
-        size_t written = currentRecordingFile.write(reinterpret_cast<const uint8_t *>(samples), byteCount);
+        size_t written = currentRecordingFile.write(reinterpret_cast<const uint8_t *>(samples), byteCount, &captureTiming.write);
         if (written == byteCount)
         {
             recordedBytes += written;
@@ -1062,7 +1074,7 @@ namespace
             if (sdRecordingBytesSinceFlush >= kSdRecordingFlushByteThreshold ||
                 (now - sdRecordingLastFlushMs) >= kSdRecordingFlushIntervalMs)
             {
-                currentRecordingFile.flush();
+                currentRecordingFile.flush(&captureTiming.flush);
                 sdRecordingBytesSinceFlush = 0;
                 sdRecordingLastFlushMs = now;
             }
@@ -1387,7 +1399,7 @@ namespace
         }
         
         // Print recording stop event to terminal in JSON format
-        StaticJsonDocument<512> terminalDoc;
+        StaticJsonDocument<768> terminalDoc;
         terminalDoc["tm"] = getFormattedTimeWithTimezone();
         terminalDoc["ty"] = "event";
         terminalDoc["ms"] = "[Record] 🔴 Recording stopped";
@@ -1407,6 +1419,14 @@ namespace
         {
             terminalDoc["reason"] = String(stopReason);
         }
+        JsonObject timing = terminalDoc.createNestedObject("capture");
+        timing["storage"] = inPsram ? "PSRAM" : "SD";
+        timing["gap_ms"] = captureTiming.maxGapMs;
+        timing["read_ms"] = captureTiming.maxReadMs;
+        timing["empty_reads"] = captureTiming.emptyReads;
+        timing["sd_wait_ms"] = std::max(captureTiming.write.maxWaitMs, captureTiming.flush.maxWaitMs);
+        timing["sd_write_ms"] = captureTiming.write.maxIoMs;
+        timing["sd_flush_ms"] = captureTiming.flush.maxIoMs;
         terminalDoc["mc"] = getDeviceId();
         terminalDoc["si"] = getSessionId();
         String terminalJson;
@@ -1438,6 +1458,8 @@ namespace
         constexpr uint32_t graceMs = 1000; // Allow normal buffer and SD flush jitter.
         if (elapsed >= uint64_t(limit) + graceMs)
         {
+            captureTiming.maxGapMs = std::max(captureTiming.maxGapMs,
+                static_cast<uint32_t>(millis() - captureTiming.lastReadMs));
             logWarnf("[Record] Capture timeout elapsed_ms=%lu limit_ms=%lu bytes=%zu",
                      static_cast<unsigned long>(elapsed), static_cast<unsigned long>(limit), recordedBytes);
             finalizeRecording(recordedBytes != 0, "capture_timeout");
@@ -1470,6 +1492,8 @@ namespace
 
         // Claim SD ownership before selecting the recording backend.
         // If SD is unavailable or busy, keep this clip in PSRAM.
+        captureTiming = CaptureTiming{};
+        captureTiming.lastReadMs = millis();
         storage_beginClip();
         const bool usePsram = isRecordingModePsram();
         struct ReleaseFailedOpen
@@ -1597,7 +1621,7 @@ namespace
 
             // Write placeholder header
             const WaveHeader header = makeWaveHeader(0, appSettings.audio.sampleRate);
-            const size_t written = currentRecordingFile.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
+            const size_t written = currentRecordingFile.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header), &captureTiming.write);
             if (written != sizeof(header))
             {
                 logErrorf("[Record] Failed to write WAV header");
@@ -1606,7 +1630,7 @@ namespace
                 storage_switchToPsramOnFailure();
                 return;
             }
-            currentRecordingFile.flush();
+            currentRecordingFile.flush(&captureTiming.flush);
             sdRecordingLastFlushMs = millis();
             sdRecordingBytesSinceFlush = 0;
             logDebugf("[Record] WAV header written to file (size: %zu bytes)", sizeof(header));
@@ -1923,15 +1947,26 @@ namespace
 
 #endif
 
+        const bool measureRead = isRecording;
+        const uint32_t readStarted = measureRead ? millis() : 0;
+        if (measureRead)
+        {
+            captureTiming.maxGapMs = std::max(captureTiming.maxGapMs, readStarted - captureTiming.lastReadMs);
+            captureTiming.lastReadMs = readStarted;
+        }
         const size_t bytesRead = kit.read(audioBuffer, sizeof(audioBuffer), pdMS_TO_TICKS(200));
+        if (measureRead)
+            captureTiming.maxReadMs = std::max(captureTiming.maxReadMs, static_cast<uint32_t>(millis() - readStarted));
         if (bytesRead == 0)
         {
+            if (measureRead) ++captureTiming.emptyReads;
             return;
         }
 
         const size_t monoSamples = splitAudioBufferForRecording(audioBuffer, bytesRead, recordingBuffer, kMonoBufferSamples);
         if (monoSamples == 0)
         {
+            if (measureRead) ++captureTiming.emptyReads;
             return;
         }
 

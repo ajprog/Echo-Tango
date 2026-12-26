@@ -238,12 +238,29 @@ namespace sd_bus
 
     void SdFile::flush()
     {
+        flush(nullptr);
+    }
+
+    void SdFile::flush(IoTiming *timing)
+    {
+        const uint32_t started = timing ? millis() : 0;
         Guard g;
+        const uint32_t ioStarted = timing ? millis() : 0;
+        if (timing)
+        {
+            const uint32_t waited = ioStarted - started;
+            if (waited > timing->maxWaitMs) timing->maxWaitMs = waited;
+        }
         if (!g.locked() || !file_)
         {
             return;
         }
         file_.flush();
+        if (timing)
+        {
+            const uint32_t elapsed = millis() - ioStarted;
+            if (elapsed > timing->maxIoMs) timing->maxIoMs = elapsed;
+        }
     }
 
     size_t SdFile::write(uint8_t c)
@@ -258,12 +275,30 @@ namespace sd_bus
 
     size_t SdFile::write(const uint8_t *buf, size_t size)
     {
+        return write(buf, size, nullptr);
+    }
+
+    size_t SdFile::write(const uint8_t *buf, size_t size, IoTiming *timing)
+    {
+        const uint32_t started = timing ? millis() : 0;
         Guard g;
+        const uint32_t ioStarted = timing ? millis() : 0;
+        if (timing)
+        {
+            const uint32_t waited = ioStarted - started;
+            if (waited > timing->maxWaitMs) timing->maxWaitMs = waited;
+        }
         if (!g.locked() || !file_)
         {
             return 0;
         }
-        return file_.write(buf, size);
+        const size_t written = file_.write(buf, size);
+        if (timing)
+        {
+            const uint32_t elapsed = millis() - ioStarted;
+            if (elapsed > timing->maxIoMs) timing->maxIoMs = elapsed;
+        }
+        return written;
     }
 
     size_t SdFile::read(uint8_t *buf, size_t size)
@@ -366,6 +401,20 @@ namespace sd_bus
             return SdFile();
         }
         return SdFile(file_.openNextFile(mode));
+    }
+
+    String SdFile::getNextFileName(bool *isDir)
+    {
+        if (isDir)
+        {
+            *isDir = false;
+        }
+        Guard g;
+        if (!g.locked() || !file_)
+        {
+            return String();
+        }
+        return file_.getNextFileName(isDir);
     }
 
     PathStatus pathStatus(const char *path)

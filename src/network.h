@@ -73,7 +73,8 @@ time_t network_getLastUploadEpoch(); // Returns epoch time of the start time of 
 unsigned long network_getTotalUploadCount(); // Returns total number of successful uploads
 unsigned long network_getTotalUploadAttempts(); // Returns total number of upload attempts (successful + failed)
 float network_getOverallUploadSuccessRate(); // Returns overall upload success rate (0.0-1.0, or -1.0 if no attempts)
-unsigned long network_getTotalEventCount(); // Returns total number of events sent
+unsigned long network_getTotalEventCount(); // Confirmed standalone and bundled events
+unsigned long network_getTotalBundledEventCount(); // Confirmed via audio uploads
 time_t network_getLastEventEpoch(); // Returns epoch time of the last event sent (0 if none)
 
 // Network quality and endpoint health functions

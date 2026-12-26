@@ -789,15 +789,13 @@ static void uploadList_seedDayFromWavs(const char* dayDir)
     size_t seededCount = 0;
     while (true)
     {
-        sd_bus::SdFile entry = dir.openNextFile();
-        if (!entry)
+        bool isDir = false;
+        const String nameStr = basenameOnly(dir.getNextFileName(&isDir));
+        if (nameStr.length() == 0)
         {
             break;
         }
-        const bool isDir = entry.isDirectory();
-        const String nameStr = String(entry.name());
-        entry.close();
-        if (isDir || nameStr.length() == 0)
+        if (isDir)
         {
             continue;
         }
@@ -851,16 +849,14 @@ static void findNewestDayDir(const String& dirPath, String& newestDayDir, uint32
         {
             break;
         }
-        sd_bus::SdFile entry = dir.openNextFile();
+        bool isDir = false;
+        const String nameStr = basenameOnly(dir.getNextFileName(&isDir));
         uploadQueue_unlockPendingDir();
-        if (!entry)
+        if (nameStr.length() == 0)
         {
             break;
         }
-        const bool isDir = entry.isDirectory();
-        const String nameStr = String(entry.name());
-        entry.close();
-        if (nameStr.length() == 0 || nameStr == "." || nameStr == "..")
+        if (nameStr == "." || nameStr == "..")
         {
             continue;
         }
@@ -1200,16 +1196,14 @@ static void scanPendingCountListLines(const String& dirPath, size_t& count, uint
         {
             break;
         }
-        sd_bus::SdFile entry = dir.openNextFile();
+        bool isDir = false;
+        const String nameStr = basenameOnly(dir.getNextFileName(&isDir));
         uploadQueue_unlockPendingDir();
-        if (!entry)
+        if (nameStr.length() == 0)
         {
             break;
         }
-        const bool isDir = entry.isDirectory();
-        const String nameStr = String(entry.name());
-        entry.close();
-        if (nameStr.length() == 0 || nameStr == "." || nameStr == "..")
+        if (nameStr == "." || nameStr == "..")
         {
             continue;
         }
@@ -1271,16 +1265,14 @@ static bool findFirstTmpPending(const String& dirPath, const String& skipPath, S
         {
             break;
         }
-        sd_bus::SdFile entry = dir.openNextFile();
+        bool isDir = false;
+        const String nameStr = basenameOnly(dir.getNextFileName(&isDir));
         uploadQueue_unlockPendingDir();
-        if (!entry)
+        if (nameStr.length() == 0)
         {
             break;
         }
-        const bool isDir = entry.isDirectory();
-        const String nameStr = String(entry.name());
-        entry.close();
-        if (nameStr.length() == 0 || nameStr == "." || nameStr == "..")
+        if (nameStr == "." || nameStr == "..")
         {
             continue;
         }
