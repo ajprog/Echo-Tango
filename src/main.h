@@ -64,10 +64,9 @@ struct SdCardSettings {
     bool formatIfMountFailed;
 };
 
-struct TimezoneSettings {
-    int8_t offsetHours;
-    uint8_t maintenanceHour;
-    uint8_t maintenanceMinute;
+struct MaintenanceSettings {
+    uint8_t hour;
+    uint8_t minute;
 };
 
 struct LogSettings {
@@ -91,7 +90,7 @@ struct AppSettings {
     UploadSettings upload;
     RtcSettings rtc;
     SdCardSettings sdCard;
-    TimezoneSettings timezone;
+    MaintenanceSettings maintenance;
     LogSettings log;
     char hostname[MAX_HOSTNAME_LENGTH + 1];
     char mqttKey[kMaxMqttKeyLength + 1];

@@ -507,7 +507,7 @@ namespace
         }
         
         // Create JSON message (include time as first parameter, then session ID on all log/event messages)
-        String timeStr = getFormattedTimeWithTimezone();
+        String timeStr = getFormattedUtcTime();
         String jsonMsg = "{\"tm\":\"" + timeStr + "\",\"ty\":\"" + String(type) + "\",\"ms\":\"";
         // Escape quotes and backslashes in the message
         for (size_t i = 0; i < message.length(); ++i)

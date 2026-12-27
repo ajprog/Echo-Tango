@@ -55,7 +55,7 @@ static void esp_task_wdt_reset(){}
 static String device("A0A3B3ED0FC0");
 static const String &getDeviceId(){return device;}
 static String getSessionId(){return "123";}
-static String getFormattedTimeWithTimezone(){return "00:00:00";}
+static String getFormattedUtcTime(){return "00:00:00";}
 static bool online=true, token=true, sd=true, paused=false, valid=true, eligible=true, rotation=true, memory=true;
 static size_t audioPending=0, psramPending=0, eventPending=0;
 struct Clock { bool timeIsValid(){return valid;} } clockMock;

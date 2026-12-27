@@ -148,10 +148,10 @@ Short form (WiFi only):
 {"status":"ok","action":"autoconfig","reboot_pending":true,"wifi_ssid":"MySSID"}
 ```
 
-Full form (9 comma-separated values):
+Full form (8 comma-separated values; legacy 9-value requests ignore the fifth field):
 
 ```
-> AUTOCONFIG SSID,PASS,192.168.1.10,8080,5,50,1000,30000,200
+> AUTOCONFIG SSID,PASS,192.168.1.10,8080,50,1000,30000,200
 {"status":"ok","action":"autoconfig","reboot_pending":true,"settings":{...}}
 ```
 
@@ -253,12 +253,6 @@ An available SD card is mounted automatically.
 | `sdCard.frequency` | int | 1000000–20000000 | SD bus frequency |
 | `sdCard.formatIfMountFailed` | bool | — | Auto-format on mount failure |
 
-### Timezone
-
-| Parameter | Type | Range |
-|-----------|------|-------|
-| `timezone.offsetHours` | int | −12 to +14 |
-
 ### RTC
 
 | Parameter | Type | Description |
@@ -308,7 +302,6 @@ If the value is the wrong type or outside the allowed range, the setting is **no
 | Parameter | Validation | When out of range |
 |-----------|------------|-------------------|
 | `audio.audioThreshold` (athr) | Integer, 0–100 | `ERR_OUT_OF_RANGE`, "audio.audioThreshold must be 0-100" |
-| `timezone.offsetHours` | Integer, −12 to +14 | `ERR_OUT_OF_RANGE`, "timezone.offsetHours must be -12 to +14" |
 | `sdCard.frequency` | Integer, 1 000 000–20 000 000 | `ERR_OUT_OF_RANGE`, "sdCard.frequency must be 1000000-20000000" |
 | `txpower` / `wifitxpower` | Integer, 1–10 | `ERR_OUT_OF_RANGE`, "wifiTxPower must be 1-10" |
 | Index parameters | e.g. `wifi[N]`, `upload.apiHosts[N]` | `ERR_OUT_OF_RANGE` if index &gt; max (e.g. "wifi index out of range") |

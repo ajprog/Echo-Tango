@@ -1,4 +1,6 @@
 #include "boondock_server.h"
+#include "dashboard_websocket.h"
+#include "dashboard_http.h"
 
 #include <WiFi.h>
 #include <ArduinoJson.h>
@@ -28,12 +30,8 @@
 #include "networkHandller.h"
 #include "main.h"
 #include "timekeeper.h"
-#include "web_html.h"
-#include "web_css.h"
-#include "web_ap_css.h"
-#include "web_js.h"
+#include "web_assets_gz.h"
 #include "wifi_enterprise.h"
-#include "web_spa_html.h"
 #include "app_js_spa_gz.h"
 #include "health.h"
 #include "system_assets.h"
@@ -44,7 +42,6 @@
 namespace
 {
     // AP Mode Web Server
-    WebServer* apWebServer = nullptr;
     std::atomic<bool> apModeActive{false};
     bool recoveryAP = false;
     unsigned long recoveryAPIdleSince = 0;
@@ -56,93 +53,13 @@ namespace
     bool testConnectionResult = false;
     String testConnectionMessage;
     String testConnectionIp;  // Store IP address after successful test connection
-    
-    class DashboardWebServer final : public WebServer
-    {
-    public:
-        using WebServer::WebServer;
 
-        bool isListening() { return static_cast<bool>(_server); }
-
-        void sendAsset(const char *contentType, const char *data, size_t length)
-        {
-            constexpr size_t kWriteSliceBytes = 2048;
-            constexpr unsigned long kStallTimeoutMs = 3000;
-            constexpr unsigned long kResponseTimeoutMs = 10000;
-            constexpr unsigned long kWriteIntervalMs = 20;
-            String header;
-            _prepareHeader(header, 200, contentType, length);
-
-            const int fd = _currentClient.fd();
-            const unsigned long startedMs = millis();
-            unsigned long lastProgressMs = startedMs;
-            size_t headerSent = 0;
-            size_t bodySent = 0;
-            int sendError = 0;
-            while (fd >= 0 && bodySent < length)
-            {
-                const unsigned long now = millis();
-                if (now - startedMs >= kResponseTimeoutMs || now - lastProgressMs >= kStallTimeoutMs)
-                {
-                    if (sendError == 0)
-                        sendError = ETIMEDOUT;
-                    break;
-                }
-
-                const bool sendingHeader = headerSent < header.length();
-                size_t &sent = sendingHeader ? headerSent : bodySent;
-                const char *source = sendingHeader ? header.c_str() : data;
-                const size_t remaining = (sendingHeader ? header.length() : length) - sent;
-                // ESP32 can read these flash-mapped assets directly. Bound each send
-                // and yield between body writes to limit pressure on Wi-Fi TX buffers.
-                const ssize_t result = lwip_send(fd, source + sent, std::min(remaining, kWriteSliceBytes), MSG_DONTWAIT);
-                if (result > 0)
-                {
-                    sent += static_cast<size_t>(result);
-                    lastProgressMs = millis();
-                    sendError = 0;
-                    if (!sendingHeader && bodySent < length)
-                        delay(kWriteIntervalMs);
-                    continue;
-                }
-
-                sendError = result == 0 ? EPIPE : errno;
-                if (sendError != EAGAIN && sendError != EWOULDBLOCK && sendError != ENOBUFS &&
-                    sendError != ENOMEM && sendError != EINTR)
-                    break;
-                delay(kWriteIntervalMs);
-            }
-
-            if (bodySent != length)
-            {
-                _currentClient.stop();
-                logLocalWarnf("[Dashboard] Incomplete %s header=%zu/%u body=%zu/%zu elapsed_ms=%lu errno=%d "
-                              "dma_free=%zu dma_largest=%zu",
-                              uri().c_str(), headerSent, static_cast<unsigned>(header.length()), bodySent, length,
-                              millis() - startedMs, fd < 0 ? EBADF : sendError,
-                              heap_caps_get_free_size(MALLOC_CAP_DMA),
-                              heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
-                return;
-            }
-            logDebugf("[Dashboard] Sent %s bytes=%zu elapsed_ms=%lu", uri().c_str(), length, millis() - startedMs);
-        }
-    };
-
+    DashboardWebServer* apWebServer = nullptr;
     DashboardWebServer* mainWebServer = nullptr;
     bool mainServerActive = false;
     
-    // Async Web Server and WebSocket for real-time updates
-    AsyncWebServer* asyncWebServer = nullptr;
-    AsyncWebSocket* ws = nullptr;
+    // Native HTTPD WebSocket listener on port 81.
     std::atomic<bool> asyncServerActive{false};
-    
-    // WebSocket subscription tracking
-    struct ClientSubscription {
-        uint32_t clientId;
-        String page; // "home", "audio", "network"
-        unsigned long lastUpdate;
-    };
-    std::vector<ClientSubscription> clientSubscriptions;
     
     // Firmware update state
     bool firmwareUpdateInProgress = false;
@@ -235,7 +152,7 @@ namespace
     // --- API response helpers ---
     // Consistent JSON envelope for every API response.
 
-    void apiOk(WebServer* srv, DynamicJsonDocument &doc)
+    void apiOk(DashboardWebServer* srv, DynamicJsonDocument &doc)
     {
         doc["status"] = "ok";
         String response;
@@ -243,12 +160,12 @@ namespace
         srv->send(200, "application/json", response);
     }
 
-    void apiOk(WebServer* srv)
+    void apiOk(DashboardWebServer* srv)
     {
         srv->send(200, "application/json", "{\"status\":\"ok\"}");
     }
 
-    void apiError(WebServer* srv, int httpCode, const char* code, const String &message)
+    void apiError(DashboardWebServer* srv, int httpCode, const char* code, const String &message)
     {
         DynamicJsonDocument doc(384);
         doc["status"] = "error";
@@ -330,10 +247,7 @@ namespace
         return static_cast<uint8_t>(~(sign | (exponent << 4) | mantissa));
     }
 
-    // Dedicated FreeRTOS task that drives boondock_server_pushLiveAudio() on a steady cadence,
-    // independent of boondock_server_loop / WebServerTask jitter. Pinned to core 0 so it shares a
-    // core with AsyncTCP (no concurrency between this task and the WS event handler on the same
-    // core, which keeps the lock-free clientSubscriptions reads safe).
+    // Dedicated live-audio producer; HTTPD owns the WebSocket sessions and sends.
     std::atomic<bool> liveAudioSenderStopped{true};
     std::atomic<bool> liveAudioSenderRunning(false);
 
@@ -341,26 +255,24 @@ namespace
     {
         const TickType_t period = pdMS_TO_TICKS(LIVE_AUDIO_PUSH_INTERVAL);
         TickType_t lastWake = xTaskGetTickCount();
+        bool hadSubscriber = false;
         while (liveAudioSenderRunning.load(std::memory_order_acquire))
         {
-            if (asyncServerActive && ws != nullptr && liveAudioPsramBuffer != nullptr)
+            const bool hasSubscriber = asyncServerActive.load() &&
+                liveAudioPsramBuffer != nullptr &&
+                dashboard_ws::hasSubscribers(dashboard_ws::Page::LiveAudio);
+            if (hasSubscriber != hadSubscriber)
             {
-                bool hasSubscribers = false;
-                for (const auto& sub : clientSubscriptions)
-                {
-                    if (sub.page == "live-audio")
-                    {
-                        hasSubscribers = true;
-                        break;
-                    }
-                }
-                if (hasSubscribers)
-                {
-                    boondock_server_pushLiveAudio();
-                }
+                if (hasSubscriber)
+                    liveAudioSamplesSentTotal = liveAudioSamplesWritten.load(std::memory_order_acquire);
+                recorder_setLiveAudioFeedEnabled(hasSubscriber);
+                hadSubscriber = hasSubscriber;
             }
+            if (hasSubscriber)
+                boondock_server_pushLiveAudio();
             vTaskDelayUntil(&lastWake, period);
         }
+        recorder_setLiveAudioFeedEnabled(false);
         liveAudioSenderStopped.store(true);
         vTaskDelete(nullptr);
     }
@@ -376,7 +288,7 @@ namespace
             nullptr,
             2,   // same priority as WebServer/RecordTask
             nullptr,
-            0);  // pin to core 0 (with AsyncTCP / lwIP)
+            0);  // pin to core 0
         if (r != pdPASS)
         {
             liveAudioSenderRunning.store(false, std::memory_order_release);
@@ -397,30 +309,10 @@ namespace
         // the caller (which may itself be a high-priority task tearing the web server down).
     }
 
-    void syncRecorderLiveAudioFeed()
-    {
-        bool hasSubscriber = false;
-        for (const auto& sub : clientSubscriptions)
-        {
-            if (sub.page == "live-audio")
-            {
-                hasSubscriber = true;
-                break;
-            }
-        }
-        static bool hadLiveAudioSubscriber = false;
-        if (hasSubscriber && !hadLiveAudioSubscriber)
-        {
-            // Start streaming from "now" only — avoid dumping a full ring of possibly stale audio.
-            liveAudioSamplesSentTotal = liveAudioSamplesWritten.load(std::memory_order_acquire);
-        }
-        hadLiveAudioSubscriber = hasSubscriber;
-        recorder_setLiveAudioFeedEnabled(asyncServerActive && hasSubscriber);
-    }
     
     // Client connection tracking
-    unsigned long lastClientActivityMs = 0;
-    bool clientWasActive = false;
+    std::atomic<unsigned long> lastClientActivityMs{0};
+    std::atomic<bool> clientWasActive{false};
     
     // Simple base64 encoding
     static const char base64_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -461,17 +353,6 @@ namespace
     static String getAPSSID()
     {
         return "Boondock-AP";
-    }
-
-    // Format timezone offset like "UTC", "UTC+5", "UTC-7"
-    static String formatTimezoneOffset(int8_t offsetHours)
-    {
-        if (offsetHours == 0)
-        {
-            return "UTC (GMT+0)";
-        }
-        String sign = offsetHours > 0 ? "+" : "";
-        return "UTC" + sign + String(offsetHours) + " (GMT" + sign + String(offsetHours) + ")";
     }
 
     // Get boot reason as human-readable string
@@ -538,34 +419,37 @@ static void clearClientActivityIfStale()
     }
 }
 
-static void handleAPRoot()
+// Both HTTP listeners use the same bounded flash-to-socket asset sender.
+static void sendGzipAsset(DashboardWebServer* server, const char* contentType,
+                          const uint8_t* data, size_t length)
+{
+    server->sendHeader("Content-Encoding", "gzip");
+    server->sendHeader("Vary", "Accept-Encoding");
+    server->sendAsset(contentType, reinterpret_cast<const char*>(data), length);
+}
+
+static void handleAPAsset(const char* contentType, const uint8_t* data, size_t length)
 {
     if (!apWebServer)
         return;
-    
     markClientActivity();
-    String html = String(FPSTR(htmlContent));
-    apWebServer->send(200, "text/html", html);
+    apWebServer->sendHeader("Cache-Control", "no-store");
+    sendGzipAsset(apWebServer, contentType, data, length);
+}
+
+static void handleAPRoot()
+{
+    handleAPAsset("text/html", htmlContentGzip, sizeof(htmlContentGzip));
 }
 
 static void handleAPStyle()
 {
-    if (!apWebServer)
-        return;
-    
-    markClientActivity();
-    String css = String(FPSTR(apCssContent));
-    apWebServer->send(200, "text/css", css);
+    handleAPAsset("text/css", apCssContentGzip, sizeof(apCssContentGzip));
 }
 
 static void handleAPScript()
 {
-    if (!apWebServer)
-        return;
-    
-    markClientActivity();
-    String js = String(FPSTR(jsContent));
-    apWebServer->send(200, "application/javascript", js);
+    handleAPAsset("application/javascript", jsContentGzip, sizeof(jsContentGzip));
 }
 
 static void handleAPDeviceInfo()
@@ -921,12 +805,13 @@ static void setupAPWebServer()
 {
     if (apWebServer != nullptr)
     {
-        apWebServer->stop();
+        if (!apWebServer->stop()) return;
         delete apWebServer;
     }
-    
-    // The setup test can also bring up STA. Keep the portal on the AP address.
-    apWebServer = new WebServer(WiFi.softAPIP(), 80);
+
+    // The native listener rejects requests received on any address except the AP.
+    apWebServer = new (std::nothrow) DashboardWebServer(WiFi.softAPIP(), 80);
+    if (!apWebServer) return;
     
     // Root page
     apWebServer->on("/", HTTP_GET, []() { handleAPRoot(); });
@@ -960,6 +845,12 @@ static void setupAPWebServer()
     });
     
     apWebServer->begin();
+    if (!apWebServer->isListening())
+    {
+        delete apWebServer;
+        apWebServer = nullptr;
+        logLocalWarnf("[AP] Native HTTP listener failed");
+    }
 }
 
 bool boondock_server_startAPMode(bool recovery)
@@ -1008,14 +899,23 @@ bool boondock_server_startAPMode(bool recovery)
 static void serviceSetupAP()
 {
     if (apWebServer == nullptr)
-        setupAPWebServer();
-    apWebServer->handleClient();
+    {
+        static unsigned long lastAttempt = 0;
+        static bool attempted = false;
+        const unsigned long now = millis();
+        if (!attempted || now - lastAttempt >= 5000)
+        {
+            attempted = true;
+            lastAttempt = now;
+            setupAPWebServer();
+        }
+    }
 
     if (!recoveryAP)
         return;
 
     const unsigned long now = millis();
-    if (testConnectionInProgress || WiFi.softAPgetStationNum() > 0)
+    if ((apWebServer && apWebServer->busy()) || testConnectionInProgress || WiFi.softAPgetStationNum() > 0)
     {
         recoveryAPIdleSince = now;
         return;
@@ -1023,6 +923,10 @@ static void serviceSetupAP()
     if (now - recoveryAPIdleSince < kRecoveryAPIdleTimeoutMs)
         return;
 
+    // Stop request processing before shutting down the radio.
+    if (apWebServer && !apWebServer->stop()) return;
+    delete apWebServer;
+    apWebServer = nullptr;
     // An abandoned setup test may still have its temporary station connected.
     WiFi.disconnect();
     if (!enterpriseWiFiStop() || !WiFi.mode(WIFI_OFF))
@@ -1031,9 +935,6 @@ static void serviceSetupAP()
         recoveryAPIdleSince = now;
         return;
     }
-    apWebServer->stop();
-    delete apWebServer;
-    apWebServer = nullptr;
     testConnectionIp = "";
     testConnectionResult = false;
     testConnectionMessage = "";
@@ -1091,85 +992,46 @@ static void handleMainRecordingsStream();
 static bool parseHttpRangeHeader(const String &rangeHeader, size_t fileSize, size_t &outStart, size_t &outEnd);
 
 // Main web server handlers - Single Page Application
-static void handleMainSPA()
+static void handleMainAsset(const char* contentType, const uint8_t* data,
+                            size_t length, String (*cachedPath)())
 {
     if (!mainWebServer)
         return;
     markClientActivity();
-    // Prevent stale SPA caching across firmware updates.
     mainWebServer->sendHeader("Cache-Control", "no-store");
-    // Prefer SD-cached SPA index if present.
     if (SYSTEM_ASSETS_CDN_HOST[0] != '\0' && isStorageModeSdCard())
     {
-        const String p = system_assets_localSpaIndexPath();
+        const String p = cachedPath();
         if (p.length() > 0 && sd_bus::exists(p))
         {
             sd_bus::SdFile f = sd_bus::open(p, FILE_READ);
             if (f)
             {
-                mainWebServer->streamFile(f, "text/html");
+                mainWebServer->streamFile(f, contentType);
                 f.close();
                 return;
             }
         }
     }
+    sendGzipAsset(mainWebServer, contentType, data, length);
+}
 
-    mainWebServer->sendAsset("text/html", spaHtmlContent, sizeof(spaHtmlContent) - 1);
+static void handleMainSPA()
+{
+    handleMainAsset("text/html", spaHtmlContentGzip, sizeof(spaHtmlContentGzip),
+                    system_assets_localSpaIndexPath);
 }
 
 static void handleMainCSS()
 {
-    if (!mainWebServer)
-        return;
-    markClientActivity();
-    // Prevent stale CSS caching across firmware updates.
-    mainWebServer->sendHeader("Cache-Control", "no-store");
-    // Prefer SD-cached CSS if present.
-    if (SYSTEM_ASSETS_CDN_HOST[0] != '\0' && isStorageModeSdCard())
-    {
-        const String p = system_assets_localSpaCssPath();
-        if (p.length() > 0 && sd_bus::exists(p))
-        {
-            sd_bus::SdFile f = sd_bus::open(p, FILE_READ);
-            if (f)
-            {
-                mainWebServer->streamFile(f, "text/css");
-                f.close();
-                return;
-            }
-        }
-    }
-
-    mainWebServer->sendAsset("text/css", cssContent, sizeof(cssContent) - 1);
+    handleMainAsset("text/css", cssContentGzip, sizeof(cssContentGzip),
+                    system_assets_localSpaCssPath);
 }
 
 static void handleMainJS()
 {
-    if (!mainWebServer)
-        return;
-    markClientActivity();
-    // Prevent stale JS caching across firmware updates.
-    mainWebServer->sendHeader("Cache-Control", "no-store");
-    // Prefer SD-cached JS if present.
-    if (SYSTEM_ASSETS_CDN_HOST[0] != '\0' && isStorageModeSdCard())
-    {
-        const String p = system_assets_localSpaJsPath();
-        if (p.length() > 0 && sd_bus::exists(p))
-        {
-            sd_bus::SdFile f = sd_bus::open(p, FILE_READ);
-            if (f)
-            {
-                mainWebServer->streamFile(f, "application/javascript");
-                f.close();
-                return;
-            }
-        }
-    }
-
-    mainWebServer->sendHeader("Content-Encoding", "gzip");
-    mainWebServer->sendHeader("Vary", "Accept-Encoding");
-    mainWebServer->sendAsset("application/javascript", reinterpret_cast<const char *>(appJsSpaGzip),
-                             appJsSpaGzipLength);
+    handleMainAsset("application/javascript", appJsSpaGzip, appJsSpaGzipLength,
+                    system_assets_localSpaJsPath);
 }
 
 static void handleMainDeviceInfo()
@@ -1331,7 +1193,7 @@ static void handleMainRecordingsFolders()
         rawPath = mainWebServer->arg("path");
     }
     String canon;
-    if (!recordings_canonicalizePath(WebServer::urlDecode(rawPath), canon))
+    if (!recordings_canonicalizePath(DashboardWebServer::urlDecode(rawPath), canon))
     {
         apiError(mainWebServer, 400, API_ERR_INVALID_VALUE, "invalid path");
         return;
@@ -1440,7 +1302,7 @@ static void handleMainRecordingsList()
     }
 
     String canon;
-    if (!recordings_canonicalizePath(WebServer::urlDecode(mainWebServer->arg("path")), canon))
+    if (!recordings_canonicalizePath(DashboardWebServer::urlDecode(mainWebServer->arg("path")), canon))
     {
         apiError(mainWebServer, 400, API_ERR_INVALID_VALUE, "invalid path");
         return;
@@ -1650,7 +1512,7 @@ static void handleMainRecordingsSummary()
     }
 
     String canon;
-    if (!recordings_canonicalizePath(WebServer::urlDecode(mainWebServer->arg("path")), canon))
+    if (!recordings_canonicalizePath(DashboardWebServer::urlDecode(mainWebServer->arg("path")), canon))
     {
         apiError(mainWebServer, 400, API_ERR_INVALID_VALUE, "invalid path");
         return;
@@ -1704,6 +1566,7 @@ static void handleMainRecordingsSummary()
             break;
         }
         mainWebServer->sendContent(reinterpret_cast<const char *>(buf), r);
+        if (!mainWebServer->responseOk()) break;
         remaining -= r;
         if ((++chunks % kRecordingsStreamChunksPerYield) == 0u)
         {
@@ -1743,7 +1606,7 @@ static void handleMainRecordingsStream()
     }
 
     String canon;
-    if (!inbox_canonicalizePath(WebServer::urlDecode(mainWebServer->arg("path")), canon))
+    if (!inbox_canonicalizePath(DashboardWebServer::urlDecode(mainWebServer->arg("path")), canon))
     {
         apiError(mainWebServer, 400, API_ERR_INVALID_VALUE, "invalid path");
         return;
@@ -1851,6 +1714,7 @@ static void handleMainRecordingsStream()
                 break;
             }
             mainWebServer->sendContent(reinterpret_cast<const char *>(buf), r);
+            if (!mainWebServer->responseOk()) break;
             remaining -= r;
             if ((++chunks % kRecordingsStreamChunksPerYield) == 0u)
             {
@@ -1874,6 +1738,7 @@ static void handleMainRecordingsStream()
                 break;
             }
             mainWebServer->sendContent(reinterpret_cast<const char *>(buf), r);
+            if (!mainWebServer->responseOk()) break;
             remaining -= r;
             if ((++chunks % kRecordingsStreamChunksPerYield) == 0u)
             {
@@ -2004,8 +1869,8 @@ static void handleMainHomeSummary()
     }
     
     doc["bootReason"] = getBootReasonString();
-    doc["maintenanceHour"] = appSettings.timezone.maintenanceHour;
-    doc["maintenanceMinute"] = appSettings.timezone.maintenanceMinute;
+    doc["maintenanceHour"] = appSettings.maintenance.hour;
+    doc["maintenanceMinute"] = appSettings.maintenance.minute;
     
     // Uptime
     unsigned long uptimeMs = millis();
@@ -2842,7 +2707,7 @@ static void handleMainNetworkSave()
 
 static void handleFirmwareUpload()
 {
-    HTTPUpload& upload = mainWebServer->upload();
+    FirmwareUpload& upload = mainWebServer->upload();
     
     if (upload.status == UPLOAD_FILE_START)
     {
@@ -2886,6 +2751,7 @@ static void handleFirmwareUpload()
             {
                 logErrorf("[Firmware] Write failed");
                 Update.printError(Serial);
+                Update.abort();
                 firmwareUpdateFailed = true;
                 firmwareUpdateError = "Failed to write firmware data";
                 firmwareUpdateInProgress = false;
@@ -3089,11 +2955,10 @@ static void handleMainAdvancedSetDefault()
     sdCard["frq"] = 10000000;
     sdCard["fmf"] = false;
     
-    // Reset timezone settings to defaults
-    JsonObject timezone = doc["t"];
-    timezone["oh"] = DEFAULT_TIMEZONE_OFFSET_HOURS;
-    timezone["mh"] = DEFAULT_MAINTENANCE_HOUR;
-    timezone["mm"] = DEFAULT_MAINTENANCE_MINUTE;
+    // Reset the UTC maintenance schedule to defaults
+    JsonObject maintenance = doc["t"];
+    maintenance["mh"] = DEFAULT_MAINTENANCE_HOUR;
+    maintenance["mm"] = DEFAULT_MAINTENANCE_MINUTE;
     
     // Reset log settings to defaults
     JsonObject log = doc["l"];
@@ -3722,21 +3587,7 @@ void boondock_server_collectAudioSample()
 
 void boondock_server_pushAudioStats()
 {
-    if (!ws || !asyncServerActive)
-        return;
-    
-    // Check if any clients are subscribed to audio
-    bool hasSubscribers = false;
-    for (const auto& sub : clientSubscriptions)
-    {
-        if (sub.page == "audio")
-        {
-            hasSubscribers = true;
-            break;
-        }
-    }
-    
-    if (!hasSubscribers)
+    if (!asyncServerActive || !dashboard_ws::hasSubscribers(dashboard_ws::Page::Audio))
         return;
     
     // Get latest stats for metadata (min/max/averages)
@@ -3769,14 +3620,8 @@ void boondock_server_pushAudioStats()
     String json;
     serializeJson(doc, json);
     
-    // Send to subscribed clients only
-    for (const auto& sub : clientSubscriptions)
-    {
-        if (sub.page == "audio")
-        {
-            ws->text(sub.clientId, json);
-        }
-    }
+    dashboard_ws::publish(dashboard_ws::Page::Audio,
+                          reinterpret_cast<const uint8_t*>(json.c_str()), json.length());
     
     // Reset buffer after sending
     wsAudioBufferReady = false;
@@ -3785,24 +3630,9 @@ void boondock_server_pushAudioStats()
 
 void boondock_server_pushLiveAudio()
 {
-    if (!ws || !asyncServerActive || liveAudioPsramBuffer == nullptr)
+    if (!asyncServerActive || liveAudioPsramBuffer == nullptr ||
+        !dashboard_ws::hasSubscribers(dashboard_ws::Page::LiveAudio))
         return;
-    
-    // Check if any clients are subscribed to live-audio
-    bool hasSubscribers = false;
-    for (const auto& sub : clientSubscriptions)
-    {
-        if (sub.page == "live-audio")
-        {
-            hasSubscribers = true;
-            break;
-        }
-    }
-    
-    if (!hasSubscribers)
-    {
-        return; // No subscribers, don't log
-    }
     
     const size_t MIN_SAMPLES_TO_SEND = 80; // ~10 ms @ 8 kHz
 
@@ -3884,17 +3714,7 @@ void boondock_server_pushLiveAudio()
         lastSendLog = nowMs;
     }
 
-    for (const auto& sub : clientSubscriptions)
-    {
-        if (sub.page == "live-audio")
-        {
-            AsyncWebSocketClient* client = ws->client(sub.clientId);
-            if (client != nullptr && client->canSend())
-            {
-                ws->binary(sub.clientId, frame, frameBytes);
-            }
-        }
-    }
+    dashboard_ws::publish(dashboard_ws::Page::LiveAudio, frame, frameBytes);
 
     free(frame);
 }
@@ -3903,7 +3723,7 @@ static void setupMainWebServer()
 {
     if (mainWebServer != nullptr)
     {
-        mainWebServer->stop();
+        if (!mainWebServer->stop()) return;
         delete mainWebServer;
     }
     
@@ -3927,12 +3747,7 @@ static void setupMainWebServer()
     mainWebServer->on("/cw", HTTP_GET, []() { handleMainSPA(); });
 #endif
     
-    // Collect Range for WAV streaming (seek / partial content)
-    {
-        static const char *kRecordedHeaders[] = {"Range"};
-        mainWebServer->collectHeaders(kRecordedHeaders, 1);
-    }
-    
+    // Native HTTPD exposes Range directly; no header collection required.
     // Static files
     mainWebServer->on("/app.css", HTTP_GET, []() { handleMainCSS(); });
     mainWebServer->on("/app.js", HTTP_GET, []() { handleMainJS(); });
@@ -4016,10 +3831,6 @@ static void setupMainWebServer()
     mainServerActive = true;
     logInfof("[Dashboard] Listening at http://%s/", WiFi.localIP().toString().c_str());
     
-    initDashboardWebSocket();
-    ws->enable(true);
-    asyncWebServer->begin();
-    asyncServerActive = true;
 
     // Initialize live audio PSRAM buffer
     if (liveAudioPsramBuffer == nullptr)
@@ -4041,8 +3852,6 @@ static void setupMainWebServer()
         }
     }
 
-    // Start the dedicated live-audio sender task now that the WebSocket and ring are ready.
-    startLiveAudioSenderTask();
 
     // Set up live audio callback in recorder
     recorder_setLiveAudioCallback([](const int16_t* samples, size_t sampleCount) {
@@ -4080,111 +3889,35 @@ static void setupMainWebServer()
         }
     });
 
-    logDebugf("[WebSocket] WebSocket server started on port 81\n");
+    initDashboardWebSocket();
 }
 
-// Keep the handler alive across listener restarts so closing clients can
-// finish their asynchronous disconnect callbacks.
+// Start (or retry) the native WebSocket listener independently of HTTP port 80.
 static void initDashboardWebSocket()
 {
-    if (asyncWebServer != nullptr)
+    if (asyncServerActive && !liveAudioSenderStopped.load())
         return;
-
-    asyncWebServer = new AsyncWebServer(81); // Use port 81 to avoid conflict with main server
-    ws = new AsyncWebSocket("/ws");
-
-    // WebSocket event handler
-    ws->onEvent([](AsyncWebSocket *server, AsyncWebSocketClient *client,
-                   AwsEventType type, void *arg, uint8_t *data, size_t len) {
-        if (type == WS_EVT_CONNECT)
+    static bool attempted = false;
+    static unsigned long lastAttempt = 0;
+    const unsigned long now = millis();
+    if (attempted && now - lastAttempt < 5000)
+        return;
+    attempted = true;
+    lastAttempt = now;
+    if (!asyncServerActive)
+    {
+        if (!dashboard_ws::start())
         {
-            logDebugf("[WebSocket] Client #%u connected from %s\n",
-                     client->id(), client->remoteIP().toString().c_str());
-            markClientActivity();
+            logLocalWarnf("[WebSocket] Native listener failed; retrying");
+            return;
         }
-        else if (type == WS_EVT_DISCONNECT)
-        {
-            logDebugf("[WebSocket] Client #%u disconnected\n", client->id());
-            // Remove client subscriptions
-            clientSubscriptions.erase(
-                std::remove_if(clientSubscriptions.begin(), clientSubscriptions.end(),
-                    [client](const ClientSubscription& sub) {
-                        return sub.clientId == client->id();
-                    }),
-                clientSubscriptions.end()
-            );
-            syncRecorderLiveAudioFeed();
-        }
-        else if (type == WS_EVT_DATA && asyncServerActive)
-        {
-            // Parse incoming message (JSON subscription request)
-            AwsFrameInfo *info = (AwsFrameInfo*)arg;
-            if (info->final && info->index == 0 && info->len == len)
-            {
-                // Complete message received
-                String message;
-                message.reserve(len + 1);
-                for (size_t i = 0; i < len; i++)
-                {
-                    message += (char)data[i];
-                }
-
-                // Parse JSON
-                DynamicJsonDocument doc(256);
-                DeserializationError error = deserializeJson(doc, message);
-                if (!error && doc.containsKey("action") && doc.containsKey("page"))
-                {
-                    String action = doc["action"].as<String>();
-                    String page = doc["page"].as<String>();
-
-                    if (action == "subscribe")
-                    {
-                        // WebSocket is only for audio graph and live audio.
-                        if (page != "audio" && page != "live-audio") return;
-                        // Add or update subscription
-                        bool found = false;
-                        for (auto& sub : clientSubscriptions)
-                        {
-                            if (sub.clientId == client->id() && sub.page == page)
-                            {
-                                sub.lastUpdate = millis();
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found)
-                        {
-                            ClientSubscription sub;
-                            sub.clientId = client->id();
-                            sub.page = page;
-                            sub.lastUpdate = millis();
-                            clientSubscriptions.push_back(sub);
-                        }
-                        logDebugf("[WebSocket] Client #%u subscribed to %s\n",
-                                 client->id(), page.c_str());
-                        markClientActivity();
-                        syncRecorderLiveAudioFeed();
-                    }
-                    else if (action == "unsubscribe")
-                    {
-                        // Remove subscription
-                        clientSubscriptions.erase(
-                            std::remove_if(clientSubscriptions.begin(), clientSubscriptions.end(),
-                                [client, page](const ClientSubscription& sub) {
-                                    return sub.clientId == client->id() && sub.page == page;
-                                }),
-                            clientSubscriptions.end()
-                        );
-                        logDebugf("[WebSocket] Client #%u unsubscribed from %s\n",
-                                 client->id(), page.c_str());
-                        syncRecorderLiveAudioFeed();
-                    }
-                }
-            }
-        }
-    });
-
-    asyncWebServer->addHandler(ws);
+        asyncServerActive = true;
+        logDebugf("[WebSocket] Native server started on port 81");
+    }
+    if (liveAudioSenderStopped.load())
+        startLiveAudioSenderTask();
+    if (!liveAudioSenderStopped.load())
+        attempted = false;
 }
 
 void boondock_server_startMainMode()
@@ -4219,14 +3952,11 @@ void boondock_server_loop()
     // Clear stale activity flag periodically
     clearClientActivityIfStale();
     
-    // Clean up WebSocket clients periodically
-    if (ws != nullptr && asyncServerActive)
-    {
-        ws->cleanupClients();
-    }
-    
-    // Push WebSocket updates at appropriate intervals
-    if (asyncServerActive && ws != nullptr && ws->count() > 0)
+    if (dashboard_ws::takeActivity())
+        markClientActivity();
+
+    // Push audio graph updates only when a client subscribes.
+    if (asyncServerActive && dashboard_ws::hasSubscribers(dashboard_ws::Page::Audio))
     {
         unsigned long now = millis();
         
@@ -4258,9 +3988,8 @@ void boondock_server_loop()
         }
         else if (mainWebServer != nullptr)
         {
-            // Check if there's a client before processing
-            mainWebServer->handleClient();
-            // Note: Activity is tracked in individual handlers via markClientActivity()
+            initDashboardWebSocket();
+            // HTTPD processes requests on its native worker task.
         }
     }
     else if (mainServerActive)
@@ -4268,7 +3997,7 @@ void boondock_server_loop()
         // Stop the dashboard before the setup server can claim port 80.
         if (mainWebServer != nullptr)
         {
-            mainWebServer->stop();
+            if (!mainWebServer->stop()) return;
             delete mainWebServer;
             mainWebServer = nullptr;
         }
@@ -4277,9 +4006,7 @@ void boondock_server_loop()
         if (asyncServerActive.exchange(false))
         {
             stopLiveAudioSenderTask();
-            ws->enable(false);
-            asyncWebServer->end();
-            ws->closeAll();
+            dashboard_ws::stop();
             recorder_setLiveAudioFeedEnabled(false);
         }
         // Reset activity tracking when server stops

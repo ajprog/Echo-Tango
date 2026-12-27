@@ -136,7 +136,7 @@ Sensitive values appear as `(hidden)` in `changes`. The handler then **blocks** 
 ### AUTOCONFIG
 **Format**:
 - Short: `autoconfig <SSID>,<PASSWORD>`
-- Full: `autoconfig <SSID>,<PASSWORD>,<HOST_IP>,<HOST_PORT>,<TIMEZONE_OFFSET>,<AUDIO_THRESHOLD>,<MIN_RECORDING_MS>,<MAX_RECORDING_MS>,<PRE_RECORDING_MS>` (nine comma-separated fields after the first comma)
+- Full: `autoconfig <SSID>,<PASSWORD>,<HOST_IP>,<HOST_PORT>,<AUDIO_THRESHOLD>,<MIN_RECORDING_MS>,<MAX_RECORDING_MS>,<PRE_RECORDING_MS>` (eight comma-separated fields). The legacy nine-field form is accepted with its obsolete fifth field ignored.
 
 **Short response**: One line such as:
 ```json
@@ -146,11 +146,11 @@ Then the firmware waits indefinitely for a line `DONE` to reboot (no `{"status":
 
 **Full response**: After save, one line such as:
 ```json
-{"status":"ok","action":"autoconfig","reboot_pending":true,"settings":{"wifi_ssid":"...","upload_host":"...","upload_port":7001,"timezone_offset":-5,"audio_threshold":50,"min_recording_ms":1000,"max_recording_ms":30000,"pre_record_ms":0}}
+{"status":"ok","action":"autoconfig","reboot_pending":true,"settings":{"wifi_ssid":"...","upload_host":"...","upload_port":7001,"audio_threshold":50,"min_recording_ms":1000,"max_recording_ms":30000,"pre_record_ms":0}}
 ```
 Then it waits up to **2 seconds** for `DONE` (early reboot) or reboots automatically.
 
-**Failure**: error JSON (wrong arity, bad port/tz/threshold, save failure, etc.).
+**Failure**: error JSON (wrong arity, bad port/threshold, save failure, etc.).
 
 ---
 
@@ -481,7 +481,6 @@ See `settings.cpp` (`STATUS` handler) for the authoritative field set.
   "ss": "<wifi_ssid>"|"",
   "rte": true|false,
   "rsc": true|false,
-  "oh": <timezone_offset_hours>,
   "wtp": <wifi_tx_power>,
   "ath": <audio_threshold>,
   "mi": <min_recording_ms>,
@@ -578,7 +577,7 @@ See `settings.cpp` (`STATUS` handler) for the authoritative field set.
 | `u` | upload | object | Upload settings |
 | `r` | rtc | object | External RTC. TANGO: MCP7941x. ECHO: stored only. |
 | `s` | sdCard | object | SD card settings |
-| `t` | timezone | object | Timezone and maintenance settings |
+| `t` | legacy `timezone` (input only) | object | UTC maintenance schedule |
 | `l` | log | object | Logging configuration |
 | `c` | cli | object | CLI settings (reserved, unused) |
 | `wtp` | wifiTxPower | integer | WiFi transmit power (1-10) |
@@ -673,13 +672,12 @@ An available SD card is mounted automatically.
 
 ---
 
-### Timezone Settings (`t` object)
+### UTC Maintenance Settings (`t` object)
 
 | Code | Full Name | Type | Description |
 |------|-----------|------|-------------|
-| `oh` | offsetHours | integer | Timezone offset from UTC (-12 to +14 hours) |
-| `mh` | maintenanceHour | integer | Maintenance hour (0-23) |
-| `mm` | maintenanceMinute | integer | Maintenance minute (0-59) |
+| `mh` | maintenanceHour | integer | UTC maintenance hour (0-23) |
+| `mm` | maintenanceMinute | integer | UTC maintenance minute (0-59) |
 
 ---
 
@@ -735,7 +733,6 @@ In `config` type messages, these codes are used:
 | `ss` | ssid | `wifi[0].ssid` |
 | `rte` | rtcEnabled | `rtc.enabled` |
 | `rsc` | recordToSdCard | `sdCard.recordToSdCard` |
-| `oh` | offsetHours | `timezone.offsetHours` |
 | `wtp` | wifiTxPower | `wifiTxPower` |
 | `ath` | audioThreshold | `audio.audioThreshold` |
 | `mi` | min | `audio.minRecordingMs` |

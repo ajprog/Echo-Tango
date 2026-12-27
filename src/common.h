@@ -80,7 +80,7 @@ String getApiAuthToken();
 String getApiAuthorizationHeader();
 String formatIsoTimestamp(time_t epochSeconds, uint64_t recordedAtMs);
 String formatIsoTimestampWithMs(time_t epochSeconds, unsigned long recordedAtMs);
-String getFormattedTimeWithTimezone(); // Returns "HH:MM:SS" with timezone offset applied
+String getFormattedUtcTime(); // Returns UTC as "HH:MM:SS"
 size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int16_t *destination, size_t destinationSamples);
 #if defined(BOONDOCK_HAS_RECORD_INPUT_CHANNEL)
 /** Live record channel index (0/1 = I2S slot). May differ from NVS until save/sync. */

@@ -1,4 +1,5 @@
 #include "network.h"
+#include "wifi_tx_diagnostics.h"
 
 #include <HTTPClient.h>
 #include <mdns.h>
@@ -160,7 +161,7 @@ bool cloudPathMonitoringPaused()
 static void wifiEmitStaTerminalSimple(const char *ev, const String &summaryLine)
 {
 	StaticJsonDocument<512> terminalDoc;
-	terminalDoc["tm"] = getFormattedTimeWithTimezone();
+	terminalDoc["tm"] = getFormattedUtcTime();
 	terminalDoc["ty"] = "event";
 	terminalDoc["ev"] = ev;
 	terminalDoc["ms"] = summaryLine;
@@ -1494,7 +1495,7 @@ void network_loop()
 			DynamicJsonDocument heartbeatDoc(512);
 			heartbeatDoc["message"] = "Ping";
 			JsonObject health = heartbeatDoc.createNestedObject("health");
-			health["tm"] = getFormattedTimeWithTimezone();
+			health["tm"] = getFormattedUtcTime();
 			health["rc"] = sessionStats.recordingCount;
 			health["uc"] = sessionStats.uploadedCount;
 			health["pq"] = system_getUploadQueueSize();
@@ -1581,6 +1582,88 @@ struct SocketWriteDeadline
 {
 	bool budgetExpired = false;
 	bool progressTimedOut = false;
+
+	// Audio attempts opt in. Log uploads and other callers keep the existing
+	// send behavior. No allocations or logging in the per-send path.
+	bool traceEnabled = false;
+	WifiTxDiagnostics wifiBefore{};
+	uint32_t calls = 0, acceptedBytes = 0, partialWrites = 0;
+	uint32_t wouldBlock = 0, noBufs = 0, noMem = 0, interrupted = 0, otherErrors = 0;
+	unsigned long maxNoProgressMs = 0, lastRetrySampleMs = 0;
+	size_t retryDmaMin = SIZE_MAX, retryBlockMin = SIZE_MAX, retryInternalMin = SIZE_MAX;
+	size_t beforeConnect = 0, afterConnect = 0, beforeClose = 0;
+
+	void beginTrace()
+	{
+		traceEnabled = true;
+		wifiBefore = wifi_tx_diagnostics_snapshot();
+		beforeConnect = heap_caps_get_free_size(MALLOC_CAP_DMA);
+	}
+
+	void observeSend(ssize_t written, size_t requested, int error, unsigned long noProgressMs)
+	{
+		if (!traceEnabled) return;
+		++calls;
+		maxNoProgressMs = std::max(maxNoProgressMs, noProgressMs);
+		if (written > 0)
+		{
+			acceptedBytes += static_cast<uint32_t>(written);
+			if (static_cast<size_t>(written) < requested) ++partialWrites;
+			return;
+		}
+		if (error == EAGAIN || error == EWOULDBLOCK) ++wouldBlock;
+		else if (error == ENOBUFS) ++noBufs;
+		else if (error == ENOMEM) ++noMem;
+		else if (error == EINTR) ++interrupted;
+		else ++otherErrors;
+
+		// The existing UploadMemoryTrace samples after successful writes;
+		// sample during backpressure as well, even when no bytes are accepted.
+		const unsigned long now = millis();
+		if (retryDmaMin == SIZE_MAX || now - lastRetrySampleMs >= 250)
+		{
+			lastRetrySampleMs = now;
+			retryDmaMin = std::min(retryDmaMin, heap_caps_get_free_size(MALLOC_CAP_DMA));
+			retryBlockMin = std::min(retryBlockMin, heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+			retryInternalMin = std::min(retryInternalMin, heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		}
+	}
+
+	void report(bool success, size_t endpointIndex, size_t audioSent, size_t audioSize,
+				size_t uploadMinDma, size_t uploadMinBlock, size_t afterClose) const
+	{
+		if (!traceEnabled) return;
+		const WifiTxDiagnostics wifiAfter = wifi_tx_diagnostics_snapshot();
+		const size_t bootDmaMin = heap_caps_get_minimum_free_size(MALLOC_CAP_DMA);
+		const uint32_t txFailures = wifiAfter.errors - wifiBefore.errors;
+		const uint32_t txNoMem = wifiAfter.noMem - wifiBefore.noMem;
+		const size_t minDma = std::min(uploadMinDma, retryDmaMin);
+		const size_t minBlock = std::min(uploadMinBlock, retryBlockMin);
+		const bool pressure = minDma < 8192 || minBlock < 2048 || noBufs || noMem || txFailures;
+		static bool reported = false;
+		static unsigned long lastReportMs = 0;
+		const unsigned long now = millis();
+		// All failures; at most one successful snapshot per minute. Abnormal
+		// successful attempts go to the existing local warning log, not events.
+		if (success && reported && now - lastReportMs < 60000) return;
+		reported = true;
+		lastReportMs = now;
+		auto log = (!success || pressure) ? logLocalWarnf : logFileInfof;
+		log("[UploadTCP] ok=%u endpoint=%zu audio_sent=%zu audio_size=%zu calls=%lu accepted=%lu partial=%lu eagain=%lu enobufs=%lu enomem=%lu eintr=%lu other=%lu max_no_progress_ms=%lu budget_expired=%u stall_timeout=%u",
+			static_cast<unsigned>(success), endpointIndex, audioSent, audioSize,
+			static_cast<unsigned long>(calls), static_cast<unsigned long>(acceptedBytes),
+			static_cast<unsigned long>(partialWrites), static_cast<unsigned long>(wouldBlock),
+			static_cast<unsigned long>(noBufs), static_cast<unsigned long>(noMem),
+			static_cast<unsigned long>(interrupted), static_cast<unsigned long>(otherErrors), maxNoProgressMs,
+			static_cast<unsigned>(budgetExpired), static_cast<unsigned>(progressTimedOut));
+		log("[UploadTCPMemory] dma_before_connect=%zu dma_after_connect=%zu upload_dma_min=%zu upload_dma_block_min=%zu retry_sampled=%u retry_dma_min=%zu retry_block_min=%zu dma_before_close=%zu dma_after_close=%zu dma_boot_min=%zu",
+			beforeConnect, afterConnect, minDma, minBlock, static_cast<unsigned>(retryDmaMin != SIZE_MAX),
+			retryDmaMin == SIZE_MAX ? 0 : retryDmaMin, retryBlockMin == SIZE_MAX ? 0 : retryBlockMin,
+			beforeClose, afterClose, bootDmaMin);
+		log("[UploadWiFiTX] calls=%lu errors=%lu no_mem=%lu last_error=%ld",
+			static_cast<unsigned long>(wifiAfter.calls - wifiBefore.calls), static_cast<unsigned long>(txFailures),
+			static_cast<unsigned long>(txNoMem), static_cast<long>(txFailures ? wifiAfter.lastError : 0));
+	}
 };
 
 // Bound time inside each send as well as the total request. Arduino's write()
@@ -1616,6 +1699,10 @@ static bool writeAudioUploadBuffer(int fd, const void *data, size_t length,
 		}
 
 		const ssize_t written = lwip_send(fd, bytes + offset, length - offset, MSG_DONTWAIT);
+		// Preserve errno before diagnostic calls can change it.
+		const int resultError = written > 0 ? 0 : (written == 0 ? EPIPE : errno);
+		if (deadline.traceEnabled)
+			deadline.observeSend(written, length - offset, resultError, millis() - lastProgressMs);
 		if (written > 0)
 		{
 			offset += static_cast<size_t>(written);
@@ -1624,7 +1711,7 @@ static bool writeAudioUploadBuffer(int fd, const void *data, size_t length,
 			continue;
 		}
 
-		sendError = written == 0 ? EPIPE : errno;
+		sendError = resultError;
 		if (sendError != EAGAIN && sendError != EWOULDBLOCK && sendError != ENOBUFS &&
 			sendError != ENOMEM && sendError != EINTR)
 		{
@@ -2034,6 +2121,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		bool localSdFailure = false;
 		String attemptError;
 		SocketWriteDeadline writeDeadline;
+		writeDeadline.beginTrace();
 		size_t audioBytesWritten = 0;
 
 		// Feed watchdog before connection attempt
@@ -2046,6 +2134,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		// Multiple endpoints will be tried, so we don't need retries per endpoint
 		const bool connected = connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, "audio_upload", 1, 3000);
 		memoryTrace.sample("connect");
+		writeDeadline.afterConnect = memoryTrace.lastDma;
 		if (!connected)
 		{
 			attemptSuccess = false;
@@ -2272,12 +2361,24 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 		const unsigned long responseTimeMs = millis() - attemptStartMs;
 		memoryTrace.sample("response");
+		writeDeadline.beforeClose = memoryTrace.lastDma;
 		dropUploadClient(clientPtr);
 		if (!request.isPsramMode)
 		{
 			audioFile.close();
 		}
 		memoryTrace.sample("closed");
+		// Keep the existing upload memory report. Merge retry minima into it,
+		// so it also reflects backpressure when send() makes no progress.
+		if (writeDeadline.retryDmaMin < memoryTrace.minDma)
+		{
+			memoryTrace.minDma = writeDeadline.retryDmaMin;
+			memoryTrace.lowStage = "tcp_backpressure";
+		}
+		memoryTrace.minBlock = std::min(memoryTrace.minBlock, writeDeadline.retryBlockMin);
+		memoryTrace.minInternal = std::min(memoryTrace.minInternal, writeDeadline.retryInternalMin);
+		writeDeadline.report(attemptSuccess, idx, audioBytesWritten, fileSize,
+				memoryTrace.minDma, memoryTrace.minBlock, memoryTrace.lastDma);
 		memoryTrace.report();
 
 		// The same local file feeds every endpoint. Let the queue retry it
@@ -2410,7 +2511,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 			// Print upload success event to terminal in JSON format
 			StaticJsonDocument<512> terminalDoc;
-			terminalDoc["tm"] = getFormattedTimeWithTimezone();
+			terminalDoc["tm"] = getFormattedUtcTime();
 			terminalDoc["ty"] = "event";
 			terminalDoc["ms"] = "[Upload] ✅ Audio file successfully uploaded";
 			terminalDoc["ev"] = "audio_upload_success";
@@ -2921,7 +3022,7 @@ static void reportDailyLog(const char *path, bool ok, const LogUploadResult &res
                            bool manual = false, int endpoint = -1)
 {
     StaticJsonDocument<448> doc;
-    doc["tm"] = getFormattedTimeWithTimezone();
+    doc["tm"] = getFormattedUtcTime();
     doc["ty"] = "event";
     doc["ev"] = ok ? "log_upload_success" : "log_upload_failed";
     doc["file"] = path;
@@ -3042,7 +3143,7 @@ static void finishManualLogJob(const char *reason)
     // Release the job-only token; never overwrite normal device auth or NVS.
     g_manualLogTarget = ManualLogTarget{};
     StaticJsonDocument<384> doc;
-    doc["tm"] = getFormattedTimeWithTimezone();
+    doc["tm"] = getFormattedUtcTime();
     doc["ty"] = "event";
     doc["ev"] = reason ? "log_upload_job_failed" : "log_upload_job_complete";
     doc["reason"] = reason ? reason : "ok";
@@ -3931,7 +4032,7 @@ static void eventDebugPrintf(const char *format, ...)
 	va_end(args);
 
 	StaticJsonDocument<384> terminalDoc;
-	terminalDoc["tm"] = getFormattedTimeWithTimezone();
+	terminalDoc["tm"] = getFormattedUtcTime();
 	terminalDoc["ty"] = "event";
 	terminalDoc["ev"] = "event_debug";
 	terminalDoc["ms"] = buffer;

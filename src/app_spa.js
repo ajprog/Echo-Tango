@@ -1752,11 +1752,8 @@ async function loadHomeData() {
           if (typeof data.maintenanceHour === 'number' && typeof data.maintenanceMinute === 'number') {
               const h = data.maintenanceHour;
               const m = data.maintenanceMinute;
-              const date = new Date();
-              date.setHours(h);
-              date.setMinutes(m);
-              const timeStr = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-              document.getElementById('maintenance-time').textContent = timeStr;
+              const timeStr = String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+              document.getElementById('maintenance-time').textContent = timeStr + ' UTC';
           } else {
               document.getElementById('maintenance-time').textContent = '--';
           }

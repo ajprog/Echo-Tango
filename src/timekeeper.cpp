@@ -18,6 +18,11 @@
 namespace
 {
     TimeKeeper g_timeKeeperInstance;
+
+    void configureNtp()
+    {
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
+    }
 }
 
 TimeKeeper &timeKeeper()
@@ -27,8 +32,7 @@ TimeKeeper &timeKeeper()
 
 void TimeKeeper::begin()
 {
-    // Apply timezone from settings (must be done before NTP sync)
-    applyTimezoneFromSettings();
+    configureNtp();
     
     // Enable aggressive startup sync mode
     startupBeginMs = millis();
@@ -169,8 +173,7 @@ bool TimeKeeper::syncFromNtp(bool force)
     lastNtpAttemptMs = nowMs;
     metrics.ntpAttempts++;
     
-    // Apply timezone from settings before NTP sync (configTime is called inside)
-    applyTimezoneFromSettings();
+    configureNtp();
 
     time_t currentTime = 0;
     const unsigned long start = millis();
@@ -470,18 +473,4 @@ bool TimeKeeper::validateTimeBeforeCriticalOperation() const
 TimeKeeper::TimeSyncMetrics TimeKeeper::getTimeSyncMetrics() const
 {
     return metrics;
-}
-
-void TimeKeeper::applyTimezoneFromSettings()
-{
-    // Convert hours to seconds for configTime
-    // configTime expects: (gmtOffset_sec, daylightOffset_sec, ...)
-    // We use a fixed offset (no daylight saving time handling)
-    long gmtOffsetSeconds = static_cast<long>(appSettings.timezone.offsetHours) * 3600L;
-    int daylightOffsetSeconds = 0; // No DST handling
-    
-    // Set timezone for NTP synchronization
-    // Note: configTime must be called before NTP sync, and it persists until next call
-    // This configures both the timezone offset and the NTP servers
-    configTime(gmtOffsetSeconds, daylightOffsetSeconds, "pool.ntp.org", "time.nist.gov", "time.google.com");
 }

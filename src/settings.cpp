@@ -114,7 +114,7 @@ namespace JsonKeys {
     constexpr const char* UPLOAD = "u";
     constexpr const char* RTC = "r";
     constexpr const char* SD_CARD = "s";
-    constexpr const char* TIMEZONE = "t";
+    constexpr const char* MAINTENANCE = "t"; // Keep the existing persisted key.
     constexpr const char* LOG = "l";
     constexpr const char* CLI = "c";
     constexpr const char* WIFI_TX_POWER = "wtp";
@@ -190,8 +190,7 @@ namespace JsonKeys {
     constexpr const char* FREQUENCY = "frq";
     constexpr const char* FORMAT_IF_MOUNT_FAILED = "fmf";
     
-    // Timezone fields
-    constexpr const char* OFFSET_HOURS = "oh";
+    // UTC maintenance fields
     constexpr const char* MAINTENANCE_HOUR = "mh";
     constexpr const char* MAINTENANCE_MINUTE = "mm";
     
@@ -1277,11 +1276,10 @@ static void appSettingsToJson(DynamicJsonDocument &doc)
     sdCard[JsonKeys::FREQUENCY] = appSettings.sdCard.frequency;
     sdCard[JsonKeys::FORMAT_IF_MOUNT_FAILED] = appSettings.sdCard.formatIfMountFailed;
 
-    // timezone
-    JsonObject timezone = doc.createNestedObject(JsonKeys::TIMEZONE);
-    timezone[JsonKeys::OFFSET_HOURS] = appSettings.timezone.offsetHours;
-    timezone[JsonKeys::MAINTENANCE_HOUR] = appSettings.timezone.maintenanceHour;
-    timezone[JsonKeys::MAINTENANCE_MINUTE] = appSettings.timezone.maintenanceMinute;
+    // UTC maintenance schedule
+    JsonObject maintenance = doc.createNestedObject(JsonKeys::MAINTENANCE);
+    maintenance[JsonKeys::MAINTENANCE_HOUR] = appSettings.maintenance.hour;
+    maintenance[JsonKeys::MAINTENANCE_MINUTE] = appSettings.maintenance.minute;
 
     // log
     JsonObject log = doc.createNestedObject(JsonKeys::LOG);
@@ -2007,53 +2005,38 @@ static bool jsonToAppSettings(const JsonObject &root)
         }
     }
 
-    // timezone
-    bool hasTimezone = (root.containsKey(JsonKeys::TIMEZONE) || root.containsKey("timezone"));
-    if (hasTimezone)
+    // Keep reading the legacy long key for saved maintenance schedules.
+    JsonObject maintenance = root.containsKey(JsonKeys::MAINTENANCE)
+        ? root[JsonKeys::MAINTENANCE].as<JsonObject>()
+        : root["timezone"].as<JsonObject>();
+    if (!maintenance.isNull())
     {
-        JsonObject timezone = root.containsKey(JsonKeys::TIMEZONE) ? root[JsonKeys::TIMEZONE].as<JsonObject>() : root["timezone"].as<JsonObject>();
-        if (timezone.containsKey(JsonKeys::OFFSET_HOURS) || timezone.containsKey("offsetHours"))
+        if (maintenance.containsKey(JsonKeys::MAINTENANCE_HOUR) || maintenance.containsKey("maintenanceHour"))
         {
-            int newValue = timezone.containsKey(JsonKeys::OFFSET_HOURS) ? timezone[JsonKeys::OFFSET_HOURS].as<int>() : timezone["offsetHours"].as<int>();
-            // Clamp to valid range (-12 to +14)
-            if (newValue < -12) newValue = -12;
-            if (newValue > 14) newValue = 14;
-            if (appSettings.timezone.offsetHours != newValue)
-            {
-                logSettingChange("timezone.offsetHours",
-                                 String(appSettings.timezone.offsetHours),
-                                 String(newValue));
-                appSettings.timezone.offsetHours = static_cast<int8_t>(newValue);
-                // Apply the new timezone immediately when loading from JSON
-                timeKeeper().applyTimezoneFromSettings();
-            }
-        }
-        if (timezone.containsKey(JsonKeys::MAINTENANCE_HOUR) || timezone.containsKey("maintenanceHour"))
-        {
-            int newValue = timezone.containsKey(JsonKeys::MAINTENANCE_HOUR) ? timezone[JsonKeys::MAINTENANCE_HOUR].as<int>() : timezone["maintenanceHour"].as<int>();
+            int newValue = maintenance.containsKey(JsonKeys::MAINTENANCE_HOUR) ? maintenance[JsonKeys::MAINTENANCE_HOUR].as<int>() : maintenance["maintenanceHour"].as<int>();
             // Clamp to valid range (0-23)
             if (newValue < 0) newValue = 0;
             if (newValue > 23) newValue = 23;
-            if (appSettings.timezone.maintenanceHour != static_cast<uint8_t>(newValue))
+            if (appSettings.maintenance.hour != static_cast<uint8_t>(newValue))
             {
-                logSettingChange("timezone.maintenanceHour",
-                                 String(appSettings.timezone.maintenanceHour),
+                logSettingChange("maintenance.hour",
+                                 String(appSettings.maintenance.hour),
                                  String(newValue));
-                appSettings.timezone.maintenanceHour = static_cast<uint8_t>(newValue);
+                appSettings.maintenance.hour = static_cast<uint8_t>(newValue);
             }
         }
-        if (timezone.containsKey(JsonKeys::MAINTENANCE_MINUTE) || timezone.containsKey("maintenanceMinute"))
+        if (maintenance.containsKey(JsonKeys::MAINTENANCE_MINUTE) || maintenance.containsKey("maintenanceMinute"))
         {
-            int newValue = timezone.containsKey(JsonKeys::MAINTENANCE_MINUTE) ? timezone[JsonKeys::MAINTENANCE_MINUTE].as<int>() : timezone["maintenanceMinute"].as<int>();
+            int newValue = maintenance.containsKey(JsonKeys::MAINTENANCE_MINUTE) ? maintenance[JsonKeys::MAINTENANCE_MINUTE].as<int>() : maintenance["maintenanceMinute"].as<int>();
             // Clamp to valid range (0-59)
             if (newValue < 0) newValue = 0;
             if (newValue > 59) newValue = 59;
-            if (appSettings.timezone.maintenanceMinute != static_cast<uint8_t>(newValue))
+            if (appSettings.maintenance.minute != static_cast<uint8_t>(newValue))
             {
-                logSettingChange("timezone.maintenanceMinute",
-                                 String(appSettings.timezone.maintenanceMinute),
+                logSettingChange("maintenance.minute",
+                                 String(appSettings.maintenance.minute),
                                  String(newValue));
-                appSettings.timezone.maintenanceMinute = static_cast<uint8_t>(newValue);
+                appSettings.maintenance.minute = static_cast<uint8_t>(newValue);
             }
         }
     }
@@ -3141,9 +3124,6 @@ bool settings_reload()
         jsonToAppSettings(root);
        // Serial.println("[Settings] Loaded from NVS");
         updateCodecGainFromSettings();
-        // Apply timezone from loaded settings (if timekeeper is initialized)
-        // Note: During initial startup, timekeeper.begin() will apply it, but this handles reloads
-        timeKeeper().applyTimezoneFromSettings();
         clearSettingsError();
         return true;
     }
@@ -4163,25 +4143,6 @@ bool settings_setParam(const String &param, const String &value)
     }
 #endif
 
-    // Timezone settings
-    if (lowerParam == "timezone.offsethours")
-    {
-        if (!isValidInteger(value)) { setSettingsErrorWithCode(ERR_INVALID_VALUE, "timezone.offsetHours expects a number"); return false; }
-        int newValue = value.toInt();
-        if (newValue < -12 || newValue > 14) { setSettingsErrorWithCode(ERR_OUT_OF_RANGE, "timezone.offsetHours must be -12 to +14"); return false; }
-        if (appSettings.timezone.offsetHours == newValue)
-        {
-            return true;
-        }
-        logSettingChange("timezone.offsetHours",
-                         String(appSettings.timezone.offsetHours),
-                         String(newValue));
-        appSettings.timezone.offsetHours = static_cast<int8_t>(newValue);
-        // Apply the new timezone immediately
-        timeKeeper().applyTimezoneFromSettings();
-        return settings_save();
-    }
-
     if (lowerParam == "upload.queuedepth")
     {
         if (!isValidInteger(value)) { setSettingsErrorWithCode(ERR_INVALID_VALUE, "upload.queueDepth expects a number"); return false; }
@@ -4806,7 +4767,7 @@ void settings_processSerial()
                     int comma1 = rest.indexOf(',');
                     if (comma1 == -1)
                     {
-                        cliError(ERR_MISSING_PARAM, "usage: AUTOCONFIG SSID,PASSWORD[,HOST_IP,PORT,TZ,THRESHOLD,MIN_MS,MAX_MS,PRE_MS]");
+                        cliError(ERR_MISSING_PARAM, "usage: AUTOCONFIG SSID,PASSWORD[,HOST_IP,PORT,THRESHOLD,MIN_MS,MAX_MS,PRE_MS]");
                         RELEASE_AND_BREAK();
                     }
                     
@@ -4878,39 +4839,44 @@ void settings_processSerial()
                         }
                     }
                     
-                    // Full version: parse all remaining parameters
+                    // Full version: eight fields, or the legacy nine-field form.
                     int comma3 = (comma2 == -1) ? -1 : rest.indexOf(',', comma2 + 1);
                     int comma4 = (comma3 == -1) ? -1 : rest.indexOf(',', comma3 + 1);
                     int comma5 = (comma4 == -1) ? -1 : rest.indexOf(',', comma4 + 1);
                     int comma6 = (comma5 == -1) ? -1 : rest.indexOf(',', comma5 + 1);
                     int comma7 = (comma6 == -1) ? -1 : rest.indexOf(',', comma6 + 1);
                     int comma8 = (comma7 == -1) ? -1 : rest.indexOf(',', comma7 + 1);
-                    
-                    if (comma2 == -1 || comma3 == -1 || comma4 == -1 || comma5 == -1 || 
-                        comma6 == -1 || comma7 == -1 || comma8 == -1)
+
+                    if (comma7 == -1 || (comma8 != -1 && rest.indexOf(',', comma8 + 1) != -1))
                     {
-                        cliError(ERR_MISSING_PARAM, "full autoconfig requires 9 comma-separated values");
+                        cliError(ERR_MISSING_PARAM, "full autoconfig requires 8 comma-separated values");
                         RELEASE_AND_BREAK();
                     }
-                    
+
                     String hostIp = rest.substring(comma2 + 1, comma3);
                     String hostPort = rest.substring(comma3 + 1, comma4);
-                    String timezoneOffset = rest.substring(comma4 + 1, comma5);
-                    String audioThreshold = rest.substring(comma5 + 1, comma6);
-                    String minRecordingMs = rest.substring(comma6 + 1, comma7);
-                    String maxRecordingMs = rest.substring(comma7 + 1, comma8);
-                    String preRecordingMs = rest.substring(comma8 + 1);
-                    
+                    // Ignore the obsolete fifth field in legacy provisioning requests.
+                    if (comma8 != -1)
+                    {
+                        comma4 = comma5;
+                        comma5 = comma6;
+                        comma6 = comma7;
+                        comma7 = comma8;
+                    }
+                    String audioThreshold = rest.substring(comma4 + 1, comma5);
+                    String minRecordingMs = rest.substring(comma5 + 1, comma6);
+                    String maxRecordingMs = rest.substring(comma6 + 1, comma7);
+                    String preRecordingMs = rest.substring(comma7 + 1);
+
                     hostIp.trim();
                     hostPort.trim();
-                    timezoneOffset.trim();
                     audioThreshold.trim();
                     minRecordingMs.trim();
                     maxRecordingMs.trim();
                     preRecordingMs.trim();
                     
-                    if (hostIp.length() == 0 || hostPort.length() == 0 || timezoneOffset.length() == 0 || 
-                        audioThreshold.length() == 0 || minRecordingMs.length() == 0 || 
+                    if (hostIp.length() == 0 || hostPort.length() == 0 ||
+                        audioThreshold.length() == 0 || minRecordingMs.length() == 0 ||
                         maxRecordingMs.length() == 0 || preRecordingMs.length() == 0)
                     {
                         cliError(ERR_MISSING_PARAM, "all parameters must be non-empty");
@@ -4921,13 +4887,6 @@ void settings_processSerial()
                     if (port <= 0 || port > 65535)
                     {
                         cliError(ERR_OUT_OF_RANGE, "port must be 1-65535");
-                        RELEASE_AND_BREAK();
-                    }
-                    
-                    int tzOffset = timezoneOffset.toInt();
-                    if (tzOffset < -12 || tzOffset > 14)
-                    {
-                        cliError(ERR_OUT_OF_RANGE, "timezone offset must be -12 to +14");
                         RELEASE_AND_BREAK();
                     }
                     
@@ -4980,16 +4939,6 @@ void settings_processSerial()
                                          String(appSettings.upload.apiPorts[0]),
                                          String(portValue));
                         appSettings.upload.apiPorts[0] = portValue;
-                    }
-                    
-                    // Set Timezone Offset
-                    int8_t tzOffsetValue = static_cast<int8_t>(tzOffset);
-                    if (appSettings.timezone.offsetHours != tzOffsetValue)
-                    {
-                        logSettingChange("timezone.offsetHours",
-                                         String(appSettings.timezone.offsetHours),
-                                         String(tzOffsetValue));
-                        appSettings.timezone.offsetHours = tzOffsetValue;
                     }
                     
                     // Set Audio Threshold
@@ -5080,7 +5029,6 @@ void settings_processSerial()
                         params["wifi_ssid"] = ssid;
                         params["upload_host"] = hostIp;
                         params["upload_port"] = port;
-                        params["timezone_offset"] = tzOffset;
                         params["audio_threshold"] = audioThresh;
                         params["min_recording_ms"] = minRecMs;
                         params["max_recording_ms"] = maxRecMs;
@@ -5344,9 +5292,10 @@ void settings_processSerial()
                     }
                     
                     time_t now = time(nullptr);
-                    struct tm* timeInfo = localtime(&now);
-                    int year = timeInfo->tm_year + 1900;
-                    int month = timeInfo->tm_mon + 1;
+                    struct tm timeInfo = {};
+                    gmtime_r(&now, &timeInfo);
+                    int year = timeInfo.tm_year + 1900;
+                    int month = timeInfo.tm_mon + 1;
                     
                     bool monthOk = storage_updateMonthlySummary(year, month);
                     bool yearOk = storage_updateYearlySummary(year);

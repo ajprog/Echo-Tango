@@ -205,8 +205,10 @@ void health_loadYearlySummary()
     
     // Get current year
     time_t now = time(nullptr);
-    struct tm* timeInfo = localtime(&now);
-    int currentYear = timeInfo->tm_year + 1900;
+    struct tm timeInfo = {};
+    if (!gmtime_r(&now, &timeInfo))
+        return;
+    int currentYear = timeInfo.tm_year + 1900;
     
     // Build path to yearly summary
     char summaryPath[32];
@@ -622,20 +624,21 @@ void maintenanceTask(void *pvParameters)
         if (!localSettingsPushPending && processEventSettingsUpdates(eventSettings))
             settingsPulledAfterOnline = true;
 
-        // Nightly monthly summary update (runs at maintenance hour, e.g., 3 AM)
+        // Nightly monthly summary update (runs at maintenance hour, e.g., 3 AM UTC)
         static int lastSummaryDay = -1;
         if (timeKeeper().timeIsValid())
         {
             time_t currentTime = time(nullptr);
-            struct tm* timeInfo = localtime(&currentTime);
+            struct tm timeInfo = {};
+            gmtime_r(&currentTime, &timeInfo);
             
-            int currentDay = timeInfo->tm_mday;
-            int currentHour = timeInfo->tm_hour;
-            int currentMinute = timeInfo->tm_min;
+            int currentDay = timeInfo.tm_mday;
+            int currentHour = timeInfo.tm_hour;
+            int currentMinute = timeInfo.tm_min;
             
-            // Run once per day at the configured maintenance hour
-            uint8_t maintHour = appSettings.timezone.maintenanceHour;
-            uint8_t maintMinute = appSettings.timezone.maintenanceMinute;
+            // Run once per day at the configured UTC maintenance hour
+            uint8_t maintHour = appSettings.maintenance.hour;
+            uint8_t maintMinute = appSettings.maintenance.minute;
             
             // Check if we're within the maintenance window (within 5 minutes of maintenance time)
             bool inMaintenanceWindow = (currentHour == maintHour && 

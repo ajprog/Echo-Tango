@@ -77,7 +77,7 @@ All events follow this JSON structure:
 {
   "message": "Recorder Configuration",
   "config": {
-    "tm": "<formatted_time_with_timezone>",
+    "tm": "<formatted_utc_time>",
     "ty": "config",
     "se": <audio_threshold>,
     "mi": <min_recording_ms>,
@@ -98,13 +98,12 @@ All events follow this JSON structure:
 {
   "message": "General Configuration",
   "config": {
-    "tm": "<formatted_time_with_timezone>",
+    "tm": "<formatted_utc_time>",
     "ty": "config",
     "fw": "<firmware_version>",
     "ss": "<wifi_ssid>",
     "rte": <rtc_enabled>,
     "usc": <use_sd_card>,
-    "oh": <timezone_offset_hours>,
     "wtp": <wifi_tx_power>,
     "mc": "<device_mac_address>",
     "si": "<session_id>"

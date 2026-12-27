@@ -11,6 +11,7 @@
 #include <freertos/task.h>
 #include <time.h>
 #include <sys/time.h>
+#include <WiFi.h>
 #include <cstring>
 
 #include "boondock_server.h"
@@ -167,7 +168,7 @@ namespace
     void cliLog(const char* level, const char* message)
     {
         StaticJsonDocument<256> doc;
-        doc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+        doc["tm"] = getFormattedUtcTime(); // Time as first parameter
         doc["ty"] = "log";
         doc["lv"] = level;
         doc["ms"] = message;
@@ -338,7 +339,7 @@ void sendConfigMessage(bool mutexAlreadyHeld)
 {
     // First message: Recorder settings
     DynamicJsonDocument recorderDoc(1024);
-    recorderDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+    recorderDoc["tm"] = getFormattedUtcTime(); // Time as first parameter
     recorderDoc["ty"] = "config";
     recorderDoc["ath"] = appSettings.audio.audioThreshold;
     recorderDoc["mrm"] = appSettings.audio.minRecordingMs;
@@ -367,7 +368,7 @@ void sendConfigMessage(bool mutexAlreadyHeld)
     
     // Second message: General settings
     DynamicJsonDocument generalDoc(1024);
-    generalDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+    generalDoc["tm"] = getFormattedUtcTime(); // Time as first parameter
     generalDoc["ty"] = "config";
     generalDoc["fw"] = FIRMWARE;
     addBuildIdentity(generalDoc.as<JsonObject>());
@@ -382,7 +383,6 @@ void sendConfigMessage(bool mutexAlreadyHeld)
     }
     
     generalDoc["rte"] = appSettings.rtc.enabled;
-    generalDoc["oh"] = appSettings.timezone.offsetHours;
     generalDoc["wtp"] = appSettings.wifiTxPower;
     generalDoc["mc"] = getDeviceId();
     generalDoc["si"] = getSessionId();
@@ -463,7 +463,7 @@ void sendHealthMessage(bool mutexAlreadyHeld)
     
     // First message: System health (RAM, Heap, WiFi, etc.)
     DynamicJsonDocument systemDoc(1024);
-    systemDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+    systemDoc["tm"] = getFormattedUtcTime(); // Time as first parameter
     systemDoc["ty"] = "health";
     
     // Storage info
@@ -506,7 +506,7 @@ void sendHealthMessage(bool mutexAlreadyHeld)
     
     // Second message: Recording health (recording stats, upload stats, etc.)
     DynamicJsonDocument recordingDoc(1024);
-    recordingDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+    recordingDoc["tm"] = getFormattedUtcTime(); // Time as first parameter
     recordingDoc["ty"] = "health";
     
     // Recording and upload stats
@@ -661,7 +661,7 @@ void serialTask(void *pvParameters)
                     if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(50)) == pdTRUE)
                     {
                         DynamicJsonDocument doc(512);
-                        doc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+                        doc["tm"] = getFormattedUtcTime(); // Time as first parameter
                         doc["ty"] = "short";
                         doc["rg"] = recorder_isRecording();
                         doc["ug"] = system_isUploading();
@@ -797,6 +797,20 @@ void setup()
         delay(50 - elapsed);
     }
     
+    // Prefer PSRAM for ordinary allocations larger than this threshold.
+    // Explicit DMA/internal-capability requests retain their existing behavior.
+    constexpr size_t kPsramMallocThreshold = 1024;
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != 0)
+    {
+        heap_caps_malloc_extmem_enable(kPsramMallocThreshold);
+        Serial.printf("[PSRAMPolicy] malloc_internal_preferred_max=%u bytes\n",
+                      static_cast<unsigned>(kPsramMallocThreshold));
+    }
+    else
+    {
+        Serial.println("[PSRAMPolicy] No PSRAM heap; allocation policy unchanged");
+    }
+
     sd_bus::init();
     logger_begin();
     logResetReason();
@@ -862,7 +876,7 @@ void setup()
     const esp_reset_reason_t reason = esp_reset_reason();
     const char* reasonStr = resetReasonToString(reason);
     StaticJsonDocument<512> initDoc;
-    initDoc["tm"] = getFormattedTimeWithTimezone(); // Time as first parameter
+    initDoc["tm"] = getFormattedUtcTime(); // Time as first parameter
     initDoc["ty"] = "log";
     initDoc["lv"] = "info";
     String initMsg = "INIT - Reset reason: ";
@@ -883,46 +897,22 @@ void setup()
     timeKeeper().begin();
 
     startAudioCodec();
-        
-    Serial.println("[DIAGNOSTIC] BEGIN storage_begin");
-    Serial.flush();
-    const bool storageReady = storage_begin();
-    Serial.printf("[DIAGNOSTIC] END storage_begin result=%d sd=%d\n",
-                  storageReady, isStorageModeSdCard());
-    Serial.flush();
-    if (storageReady)
+
+    if (storage_begin())
     {
         if (isStorageModeSdCard())
-        {
-            Serial.println("[DIAGNOSTIC] BEGIN sdFirmwareUpdateAtBoot");
-            Serial.flush();
             sdFirmwareUpdateAtBoot();
-            Serial.println("[DIAGNOSTIC] END sdFirmwareUpdateAtBoot");
-            Serial.flush();
-        }
 
         //Initialize in-memory queue PSRAM even if SD card is available.
-        Serial.println("[DIAGNOSTIC] BEGIN psramQueue_begin");
-        Serial.flush();
         psramQueue_begin();
-        Serial.println("[DIAGNOSTIC] END psramQueue_begin");
-        Serial.flush();
 
         // Initialize filesystem-based queue
-        Serial.println("[DIAGNOSTIC] BEGIN uploadQueue_begin");
-        Serial.flush();
         uploadQueue_begin();
-        Serial.println("[DIAGNOSTIC] END uploadQueue_begin");
-        Serial.flush();
-        
+
         // Clean up one .tmp file in SD card mode (move to /trash)
         // Remaining files will be cleaned up by overnight maintenance
         if (isStorageModeSdCard()) {
-            Serial.println("[DIAGNOSTIC] BEGIN uploadQueue_cleanupOneTempFile");
-            Serial.flush();
             uploadQueue_cleanupOneTempFile();
-            Serial.println("[DIAGNOSTIC] END uploadQueue_cleanupOneTempFile");
-            Serial.flush();
         }
     }
     else
@@ -1103,7 +1093,7 @@ void setup()
         const bool sdReady = storageOk && isStorageModeSdCard();
         StaticJsonDocument<384> readyDoc;
         readyDoc["ty"] = "ready";
-        readyDoc["tm"] = getFormattedTimeWithTimezone();
+        readyDoc["tm"] = getFormattedUtcTime();
         readyDoc["ms"] = "Device setup complete";
         readyDoc["mc"] = getDeviceId();
         readyDoc["si"] = getSessionId();

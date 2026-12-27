@@ -1,3 +1,4 @@
 .pio/*
 .vscode/*
 tests/*
+/src/web_assets_gz.h

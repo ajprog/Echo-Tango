@@ -84,12 +84,12 @@ The remaining sections are described below.
   - **Description**: Controls if and how the SD card is used for recording.  
   - See [SD Card Settings](#sd-card-settings) for fields.
 
-- **`t` / `timezone` – Timezone and maintenance**  
-  - **Short key**: `t`  
-  - **Legacy key**: `timezone`  
-  - **Type**: object  
-  - **Description**: Device timezone offset and daily maintenance window.  
-  - See [Timezone Settings](#timezone-settings) for fields.
+- **`t` – UTC maintenance**
+  - **Short key**: `t`
+  - **Legacy input key**: `timezone`
+  - **Type**: object
+  - **Description**: Daily maintenance window in UTC.
+  - See [UTC Maintenance Settings](#utc-maintenance-settings) for fields.
 
 - **`l` / `log` – Logging configuration**  
   - **Short key**: `l`  
@@ -372,24 +372,17 @@ values are ignored. See [SD firmware update](SD_FIRMWARE_UPDATE.md).
 
 ---
 
-## Timezone Settings
+## UTC Maintenance Settings
 
-Top-level key: **`t`** (short) or **`timezone`** (legacy).  
-Type: object.
-
-- **`oh` / `offsetHours`**  
-  - **Short key**: `oh`  
-  - **Legacy key**: `offsetHours`  
-  - **Type**: integer  
-  - **Valid range**: −12 to +14; values are clamped.  
-  - **Description**: Fixed timezone offset from UTC, in hours.
+Top-level key: **`t`**. The legacy input key `timezone` remains readable.
+Type: object. Legacy offset values are ignored.
 
 - **`mh` / `maintenanceHour`**  
   - **Short key**: `mh`  
   - **Legacy key**: `maintenanceHour`  
   - **Type**: integer  
   - **Valid range**: 0–23; values are clamped.  
-  - **Description**: Hour of day (local time) when daily maintenance tasks may run.
+  - **Description**: Hour of day (UTC) when daily maintenance tasks may run.
 
 - **`mm` / `maintenanceMinute`**  
   - **Short key**: `mm`  

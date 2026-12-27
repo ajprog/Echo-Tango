@@ -5,7 +5,7 @@
 #ifndef FIRMWARE_PREFIX
 #define FIRMWARE_PREFIX "TANGO"  // Default fallback
 #endif
-#define FIRMWARE FIRMWARE_PREFIX "-v2.0.0-beta.06a"
+#define FIRMWARE FIRMWARE_PREFIX "-v2.0.0-beta.06b"
 #define CONFIG_VERSION "1.0.0"
 
 // Human-readable product name for UI (browser title, sidebar, API field "product")
@@ -140,9 +140,8 @@
 #define DEFAULT_RTC_ENABLED false
 #endif
 
-#define DEFAULT_TIMEZONE_OFFSET_HOURS 0  // UTC offset in hours (0 = UTC, -5 = EST, +5 = IST, etc.)
-#define DEFAULT_MAINTENANCE_HOUR 3       // Default maintenance hour (3 AM local time)
-#define DEFAULT_MAINTENANCE_MINUTE 0     // Default maintenance minute (3:00 AM local time)
+#define DEFAULT_MAINTENANCE_HOUR 3       // Default maintenance hour (3 AM UTC)
+#define DEFAULT_MAINTENANCE_MINUTE 0     // Default maintenance minute (3:00 AM UTC)
 
 // Log filter defaults
 // Serial: Fatal, Error, Warning enabled; Info, Debug, Event disabled
@@ -221,7 +220,7 @@
 
 // Event debugging logs: set to 1 to print event queue/send status to logs, 0 to disable.
 #ifndef EVENT_DEBUG_LOGS
-#define EVENT_DEBUG_LOGS 1
+#define EVENT_DEBUG_LOGS 0
 #endif
 
 #if defined(ECHO)

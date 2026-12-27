@@ -610,12 +610,11 @@ response body in **Settings Download**.
 | `frq` | frequency | int (1M–20M) | SD bus frequency in Hz |
 | `fmf` | formatIfMountFailed | bool | Auto-format SD on mount failure |
 
-#### `t` — Timezone
+#### `t` — UTC maintenance
 
 | Key | Full name | Type | Description |
 |-----|-----------|------|-------------|
-| `oh` | offsetHours | int (-12 to +14) | UTC offset in hours |
-| `mh` | maintenanceHour | int (0–23) | Hour to run daily maintenance |
+| `mh` | maintenanceHour | int (0–23) | UTC hour to run daily maintenance |
 | `mm` | maintenanceMinute | int (0–59) | Minute to run daily maintenance |
 
 #### `l` — Log Levels

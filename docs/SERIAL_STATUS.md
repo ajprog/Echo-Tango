@@ -5,7 +5,7 @@ This document describes **JSON lines printed to UART automatically** by the firm
 - **Baud rate**: 115200 (see `Serial.begin` in `main.cpp`).
 - **Format**: One JSON object per line; messages are written atomically where possible (mutex + `Serial.write` + flush).
 - **Common fields** (when present):
-  - **`tm`**: Local time string from `getFormattedTimeWithTimezone()` (not UTC unless configured that way).
+  - **`tm`**: UTC time string from `getFormattedUtcTime()` (`HH:MM:SS`).
   - **`mc`**: Device ID (MAC-style string from `getDeviceId()`).
   - **`si`**: Session ID (`getSessionId()`), new each boot.
 
@@ -95,7 +95,6 @@ Emitted once at the end of `setup()`.
 | `fw` | Firmware string (`FIRMWARE`) |
 | `ss` | WiFi SSID for slot 0 (or `""`) |
 | `rte` | RTC enabled setting. On TANGO, `true` starts the MCP7941x. ECHO stores the flag and has no chip. |
-| `oh` | Timezone offset hours |
 | `wtp` | WiFi TX power (1–10) |
 | `mc`, `si` | Device and session ID |
 

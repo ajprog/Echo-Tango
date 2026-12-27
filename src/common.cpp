@@ -103,10 +103,9 @@ AppSettings appSettings = []() {
     settings.sdCard.frequency = 10000000;   // 10MHz
     settings.sdCard.formatIfMountFailed = false; // Don't auto-format (safer)
 
-    // Initialize timezone settings (default: UTC)
-    settings.timezone.offsetHours = DEFAULT_TIMEZONE_OFFSET_HOURS;
-    settings.timezone.maintenanceHour = DEFAULT_MAINTENANCE_HOUR;
-    settings.timezone.maintenanceMinute = DEFAULT_MAINTENANCE_MINUTE;
+    // Initialize daily maintenance time (UTC)
+    settings.maintenance.hour = DEFAULT_MAINTENANCE_HOUR;
+    settings.maintenance.minute = DEFAULT_MAINTENANCE_MINUTE;
 
     // Initialize log filter settings (all enabled by default)
     settings.log.serialFatal = DEFAULT_LOG_SERIAL_FATAL;
@@ -195,37 +194,12 @@ bool parseUnsignedNumber(const String &text, size_t start, size_t length, int &v
     return true;
 }
 
-bool parseIsoTimestampToEpoch(const String &timestampInput, time_t &epochSeconds, long &microseconds)
+// Convert a validated UTC calendar date without depending on the process timezone.
+static bool utcCalendarSeconds(int year, int month, int day, int hour, int minute,
+                               int second, int64_t &totalSeconds)
 {
-    String timestamp = timestampInput;
-    timestamp.trim();
-
-    if (timestamp.length() < 19)
-    {
-        return false;
-    }
-
-    if (timestamp.charAt(4) != '-' || timestamp.charAt(7) != '-' || timestamp.charAt(10) != 'T' ||
-        timestamp.charAt(13) != ':' || timestamp.charAt(16) != ':')
-    {
-        return false;
-    }
-
-    int year = 0;
-    int month = 0;
-    int day = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-
-    if (!parseUnsignedNumber(timestamp, 0, 4, year) || !parseUnsignedNumber(timestamp, 5, 2, month) ||
-        !parseUnsignedNumber(timestamp, 8, 2, day) || !parseUnsignedNumber(timestamp, 11, 2, hour) ||
-        !parseUnsignedNumber(timestamp, 14, 2, minute) || !parseUnsignedNumber(timestamp, 17, 2, second))
-    {
-        return false;
-    }
-
-    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60)
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60)
     {
         return false;
     }
@@ -260,7 +234,55 @@ bool parseIsoTimestampToEpoch(const String &timestampInput, time_t &epochSeconds
 
     days += (day - 1);
 
-    int64_t totalSeconds = days * 86400LL + hour * 3600LL + minute * 60LL + second;
+    totalSeconds = days * 86400LL + hour * 3600LL + minute * 60LL + second;
+    return true;
+}
+
+static time_t utcCalendarEpoch(int year, int month, int day,
+                               int hour = 0, int minute = 0, int second = 0)
+{
+    int64_t seconds = 0;
+    if (!utcCalendarSeconds(year, month, day, hour, minute, second, seconds))
+        return 0;
+    const time_t epoch = static_cast<time_t>(seconds);
+    return static_cast<int64_t>(epoch) == seconds ? epoch : 0;
+}
+
+bool parseIsoTimestampToEpoch(const String &timestampInput, time_t &epochSeconds, long &microseconds)
+{
+    String timestamp = timestampInput;
+    timestamp.trim();
+
+    if (timestamp.length() < 19)
+    {
+        return false;
+    }
+
+    if (timestamp.charAt(4) != '-' || timestamp.charAt(7) != '-' || timestamp.charAt(10) != 'T' ||
+        timestamp.charAt(13) != ':' || timestamp.charAt(16) != ':')
+    {
+        return false;
+    }
+
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+
+    if (!parseUnsignedNumber(timestamp, 0, 4, year) || !parseUnsignedNumber(timestamp, 5, 2, month) ||
+        !parseUnsignedNumber(timestamp, 8, 2, day) || !parseUnsignedNumber(timestamp, 11, 2, hour) ||
+        !parseUnsignedNumber(timestamp, 14, 2, minute) || !parseUnsignedNumber(timestamp, 17, 2, second))
+    {
+        return false;
+    }
+
+    int64_t totalSeconds = 0;
+    if (!utcCalendarSeconds(year, month, day, hour, minute, second, totalSeconds))
+    {
+        return false;
+    }
 
     size_t cursor = 19;
 
@@ -591,47 +613,16 @@ String formatIsoTimestampWithMs(time_t epochSeconds, unsigned long recordedAtMs)
     return String(fallback);
 }
 
-String getFormattedTimeWithTimezone()
+String getFormattedUtcTime()
 {
-    time_t now = 0;
-    time(&now);
-    
-    // Get local time structure (localtime_r respects timezone set by configTime)
+    const time_t now = time(nullptr);
     struct tm timeinfo = {};
-#if defined(ESP32)
-    localtime_r(&now, &timeinfo);
-#else
-    struct tm *timePtr = localtime(&now);
-    if (timePtr != nullptr)
-    {
-        timeinfo = *timePtr;
-    }
-#endif
-    
-    // Format as "HH:MM:SS"
     char buffer[10] = {0};
-    if (timeinfo.tm_year > 0 && strftime(buffer, sizeof(buffer), "%H:%M:%S", &timeinfo) > 0)
+    if (gmtime_r(&now, &timeinfo) &&
+        strftime(buffer, sizeof(buffer), "%H:%M:%S", &timeinfo) > 0)
     {
         return String(buffer);
     }
-    
-    // Fallback if time is not valid - apply offset manually as backup
-    int8_t offsetHours = appSettings.timezone.offsetHours;
-    time_t localTime = now + (static_cast<time_t>(offsetHours) * 3600L);
-#if defined(ESP32)
-    gmtime_r(&localTime, &timeinfo);
-#else
-    timePtr = gmtime(&localTime);
-    if (timePtr != nullptr)
-    {
-        timeinfo = *timePtr;
-    }
-#endif
-    if (strftime(buffer, sizeof(buffer), "%H:%M:%S", &timeinfo) > 0)
-    {
-        return String(buffer);
-    }
-    
     return String("00:00:00");
 }
 
@@ -1102,11 +1093,7 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
         int y = 0, m = 0, d = 0;
         if (sscanf(dirPath.c_str(), "/inbox/%d/%d/%d", &y, &m, &d) == 3)
         {
-            struct tm fileDate = {};
-            fileDate.tm_year = y - 1900;
-            fileDate.tm_mon = m - 1;
-            fileDate.tm_mday = d;
-            const time_t fileEpoch = mktime(&fileDate);
+            const time_t fileEpoch = utcCalendarEpoch(y, m, d);
             if (!isEpochValid(fileEpoch) || now - fileEpoch <= maxAgeSeconds)
                 return 0;
         }
@@ -1156,11 +1143,7 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
                         int y = 0, m = 0, d = 0;
                         if (sscanf(dirPath.c_str(), "/inbox/%d/%d/%d", &y, &m, &d) == 3)
                         {
-                            struct tm fileDate = {};
-                            fileDate.tm_year = y - 1900;
-                            fileDate.tm_mon = m - 1;
-                            fileDate.tm_mday = d;
-                            time_t fileEpoch = mktime(&fileDate);
+                            const time_t fileEpoch = utcCalendarEpoch(y, m, d);
                             
                             if (isEpochValid(fileEpoch) && (now - fileEpoch) > maxAgeSeconds)
                             {
@@ -1183,14 +1166,7 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
                         int matched = sscanf(nameWithoutExt.c_str(), "%d-%d-%d-%d-%d-%d", &y, &mo, &d, &hh, &mm, &ss);
                         if (matched == 6)
                         {
-                            struct tm fileDate = {};
-                            fileDate.tm_year = y - 1900;
-                            fileDate.tm_mon = mo - 1;
-                            fileDate.tm_mday = d;
-                            fileDate.tm_hour = hh;
-                            fileDate.tm_min = mm;
-                            fileDate.tm_sec = ss;
-                            time_t fileEpoch = mktime(&fileDate);
+                            const time_t fileEpoch = utcCalendarEpoch(y, mo, d, hh, mm, ss);
                             
                             if (isEpochValid(fileEpoch) && (now - fileEpoch) > maxAgeSeconds)
                             {
@@ -1631,14 +1607,7 @@ bool storage_deleteOldestFolderIfNeeded()
                 int y = 0, m = 0, d = 0;
                 if (sscanf(child.c_str(), "/inbox/%d/%d/%d", &y, &m, &d) == 3)
                 {
-                    struct tm folderDate = {};
-                    folderDate.tm_year = y - 1900;
-                    folderDate.tm_mon = m - 1;
-                    folderDate.tm_mday = d;
-                    folderDate.tm_hour = 0;
-                    folderDate.tm_min = 0;
-                    folderDate.tm_sec = 0;
-                    time_t folderEpoch = mktime(&folderDate);
+                    const time_t folderEpoch = utcCalendarEpoch(y, m, d);
                     
                     if (isEpochValid(folderEpoch))
                     {
@@ -2050,9 +2019,10 @@ bool storage_updateMonthlySummary(int year, int month)
     
     // Add generation timestamp
     time_t now = time(nullptr);
-    struct tm* timeInfo = localtime(&now);
-    char timestampBuf[32];
-    strftime(timestampBuf, sizeof(timestampBuf), "%Y-%m-%dT%H:%M:%S", timeInfo);
+    struct tm timeInfo = {};
+    char timestampBuf[32] = {};
+    if (gmtime_r(&now, &timeInfo))
+        strftime(timestampBuf, sizeof(timestampBuf), "%Y-%m-%dT%H:%M:%SZ", &timeInfo);
     summaryDoc["generatedAt"] = timestampBuf;
     summaryDoc["generatedAtEpoch"] = static_cast<unsigned long>(now);
     
@@ -2201,9 +2171,10 @@ bool storage_updateYearlySummary(int year)
     
     // Add generation timestamp
     time_t now = time(nullptr);
-    struct tm* timeInfo = localtime(&now);
-    char timestampBuf[32];
-    strftime(timestampBuf, sizeof(timestampBuf), "%Y-%m-%dT%H:%M:%S", timeInfo);
+    struct tm timeInfo = {};
+    char timestampBuf[32] = {};
+    if (gmtime_r(&now, &timeInfo))
+        strftime(timestampBuf, sizeof(timestampBuf), "%Y-%m-%dT%H:%M:%SZ", &timeInfo);
     summaryDoc["generatedAt"] = timestampBuf;
     summaryDoc["generatedAtEpoch"] = static_cast<unsigned long>(now);
     
@@ -2234,11 +2205,13 @@ void storage_runNightlySummaryUpdate()
     }
     
     time_t now = time(nullptr);
-    struct tm* timeInfo = localtime(&now);
+    struct tm timeInfo = {};
+    if (!gmtime_r(&now, &timeInfo))
+        return;
     
-    int currentYear = timeInfo->tm_year + 1900;
-    int currentMonth = timeInfo->tm_mon + 1;
-    int currentDay = timeInfo->tm_mday;
+    int currentYear = timeInfo.tm_year + 1900;
+    int currentMonth = timeInfo.tm_mon + 1;
+    int currentDay = timeInfo.tm_mday;
     
     // Always update current month and year
     storage_updateMonthlySummary(currentYear, currentMonth);

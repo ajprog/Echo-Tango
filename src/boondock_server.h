@@ -1,9 +1,6 @@
 #pragma once
 
 #include <Arduino.h>
-#include <WebServer.h>
-#include <ESPAsyncWebServer.h>
-#include <AsyncWebSocket.h>
 
 // Forward declarations
 bool boondock_server_startAPMode(bool recovery = false);

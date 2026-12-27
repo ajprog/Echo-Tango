@@ -20,9 +20,6 @@ public:
 
     void notifyNetworkConnected();
 
-    // Apply timezone from settings (call when timezone setting changes)
-    void applyTimezoneFromSettings();
-
     // TANGO: start or stop the MCP7941x from appSettings.rtc.enabled.
     // Other builds keep hasRtc() false.
     void refreshExternalRtc();

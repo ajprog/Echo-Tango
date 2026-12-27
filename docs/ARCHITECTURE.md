@@ -84,7 +84,7 @@ WiFi and HTTP communication layer.
 
 Configuration management backed by NVS.
 
-- **Stored settings** – WiFi, audio (threshold, duration, gain), upload hosts, RTC, SD card, timezone, logging
+- **Stored settings** – WiFi, audio (threshold, duration, gain), upload hosts, RTC, SD card, UTC maintenance, logging
 - **Serial CLI** – Text commands (`SET param value`, `REBOOT`, etc.) and AUTOCONFIG JSON
 - **Server sync** – Push/pull JSON from API with masking for sensitive fields
 
@@ -111,7 +111,7 @@ HTTP + WebSocket server for management and live streaming.
 Central time synchronization.
 
 - **Sources** – On TANGO, the MCP7941x (GPIO 21 SDA, GPIO 22 SCL) when `rtc.enabled` is true, then NTP and API timestamps. NTP and API time are written back to the chip. ECHO has no external RTC. See [RTC_MCP7941X.md](RTC_MCP7941X.md).
-- **Timezone** – Offset and maintenance window (e.g. 3 AM local). The chip stores UTC.
+- **UTC maintenance** – Daily maintenance window (e.g. 3 AM UTC). The chip stores UTC.
 - **Boot-time** – Tracks `millis()` at boot for time reconstruction when sync is delayed
 
 **Notable APIs:** `timeKeeper().refreshExternalRtc()`, `timeKeeper().syncFromRtc()`, `timeKeeper().ensureTimeFromNtp()`, `timeKeeper().timeIsValid()`, `timeKeeper().syncFromApiResponse()`.
@@ -148,7 +148,7 @@ Shared helpers and types.
 
 - **Device/session** – `getDeviceId()` (MAC), `getSessionId()`
 - **Audio** – `calculateDb()`, `calculatePeakSample()`, WAV header creation
-- **Time** – `parseIsoTimestampToEpoch()`, `formatIsoTimestamp()`, `getFormattedTimeWithTimezone()`
+- **Time** – `parseIsoTimestampToEpoch()`, `formatIsoTimestamp()`, `getFormattedUtcTime()`
 - **Storage** – Storage mode queries, path helpers, cleanup and summary calls
 - **Serial** – `serialWriteJsonAtomic()` for JSON output
 
@@ -218,7 +218,7 @@ Microphone → Codec (ES8388) → Recorder
 - **Audio** – Sample rate (8 kHz), threshold (0–100), pre-record, min/max duration, codec gain
 - **Upload** – Multiple API hosts/ports, per-endpoint enable
 - **Storage** – SD card vs PSRAM, `recordToSdCard` flag
-- **Timezone** – Offset (hours), maintenance hour/minute
+- **UTC maintenance** – Maintenance hour/minute
 - **Logging** – Per-level filters for serial and file
 
 ---

@@ -63,7 +63,7 @@ Every event is sent as a JSON body with:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `tm` | string | Formatted time with timezone (e.g. `"16:56:22"`). |
+| `tm` | string | Formatted UTC time (e.g. `"16:56:22"`). |
 | `rc` | int | Session recording count. |
 | `uc` | int | Session uploaded count. |
 | `pq` | int | Upload queue size. |

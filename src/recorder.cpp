@@ -1400,7 +1400,7 @@ namespace
         
         // Print recording stop event to terminal in JSON format
         StaticJsonDocument<768> terminalDoc;
-        terminalDoc["tm"] = getFormattedTimeWithTimezone();
+        terminalDoc["tm"] = getFormattedUtcTime();
         terminalDoc["ty"] = "event";
         terminalDoc["ms"] = "[Record] 🔴 Recording stopped";
         terminalDoc["ev"] = "record_end";
@@ -1698,7 +1698,7 @@ namespace
         
         // Print recording start event to terminal in JSON format
         StaticJsonDocument<512> terminalDoc;
-        terminalDoc["tm"] = getFormattedTimeWithTimezone();
+        terminalDoc["tm"] = getFormattedUtcTime();
         terminalDoc["ty"] = "event";
         terminalDoc["ms"] = "[Record] 🟢 Recording started";
         terminalDoc["ev"] = "record_begin";
@@ -1777,7 +1777,7 @@ namespace
                     {
                         logWarnf("[Playback] Cloud download failed: %s", cpr.fileName);
                         StaticJsonDocument<512> terminalDoc;
-                        terminalDoc["tm"] = getFormattedTimeWithTimezone();
+                        terminalDoc["tm"] = getFormattedUtcTime();
                         terminalDoc["ty"] = "event";
                         terminalDoc["ms"] = wantTransmit
                             ? "[Playback] Cloud transmit download failed"
