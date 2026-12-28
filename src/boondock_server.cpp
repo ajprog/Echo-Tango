@@ -43,9 +43,12 @@ namespace
 {
     // AP Mode Web Server
     std::atomic<bool> apModeActive{false};
-    bool recoveryAP = false;
-    unsigned long recoveryAPIdleSince = 0;
-    constexpr unsigned long kRecoveryAPIdleTimeoutMs = 3UL * 60 * 1000;
+    // Recovery retries and portal radio operations are mutually exclusive.
+    enum class RecoveryRadioOwner : uint32_t { Idle, Portal, Retry, Recovered };
+    std::atomic<bool> recoveryAP{false};
+    std::atomic<RecoveryRadioOwner> recoveryRadioOwner{RecoveryRadioOwner::Idle};
+    std::atomic<unsigned long> recoveryRetryFinishedMs{0};
+    constexpr unsigned long kRecoveryRetryIntervalMs = 30000UL;
     String testConnectionSsid;
     String testConnectionPassword;
     std::atomic<bool> testConnectionInProgress{false};
@@ -53,6 +56,39 @@ namespace
     bool testConnectionResult = false;
     String testConnectionMessage;
     String testConnectionIp;  // Store IP address after successful test connection
+
+    class RecoveryPortalGuard
+    {
+    public:
+        RecoveryPortalGuard() : recovery_(recoveryAP.load())
+        {
+            if (!recovery_)
+                return;
+            auto expected = RecoveryRadioOwner::Idle;
+            owns_ = recoveryRadioOwner.compare_exchange_strong(expected, RecoveryRadioOwner::Portal);
+            if (owns_ && testConnectionInProgress.load())
+            {
+                recoveryRadioOwner.store(RecoveryRadioOwner::Idle);
+                owns_ = false;
+            }
+        }
+
+        ~RecoveryPortalGuard()
+        {
+            if (owns_)
+            {
+                // Give the operator time to save after a manual connection test.
+                recoveryRetryFinishedMs.store(millis());
+                recoveryRadioOwner.store(RecoveryRadioOwner::Idle);
+            }
+        }
+
+        explicit operator bool() const { return !recovery_ || owns_; }
+
+    private:
+        bool recovery_;
+        bool owns_ = false;
+    };
 
     DashboardWebServer* apWebServer = nullptr;
     DashboardWebServer* mainWebServer = nullptr;
@@ -489,6 +525,13 @@ static void handleAPWiFiScan()
 {
     if (!apWebServer)
         return;
+
+    RecoveryPortalGuard radio;
+    if (!radio)
+    {
+        apWebServer->send(409, "application/json", "{\"success\":false,\"message\":\"WiFi recovery or test in progress; retry shortly.\"}");
+        return;
+    }
     
     markClientActivity();
     // Scan for networks
@@ -514,6 +557,13 @@ static void handleAPWiFiTest()
 {
     if (!apWebServer)
         return;
+
+    RecoveryPortalGuard radio;
+    if (!radio)
+    {
+        apWebServer->send(409, "application/json", "{\"success\":false,\"message\":\"WiFi recovery or test in progress; retry shortly.\"}");
+        return;
+    }
     
     markClientActivity();
     if (!apWebServer->hasArg("plain"))
@@ -690,6 +740,13 @@ static void handleAPWiFiSave()
 {
     if (!apWebServer)
         return;
+
+    RecoveryPortalGuard radio;
+    if (!radio)
+    {
+        apWebServer->send(409, "application/json", "{\"success\":false,\"message\":\"WiFi recovery or test in progress; retry shortly.\"}");
+        return;
+    }
     
     markClientActivity();
     if (!apWebServer->hasArg("plain"))
@@ -860,7 +917,7 @@ bool boondock_server_startAPMode(bool recovery)
 
     // Stop the station first. Saved Boondock profiles are kept in application NVS.
     WiFi.disconnect(true, true);
-    if (!WiFi.mode(WIFI_AP))
+    if (!WiFi.mode(recovery ? WIFI_AP_STA : WIFI_AP))
     {
         logErrorf("[AP] Could not enable Access Point mode");
         return false;
@@ -889,11 +946,38 @@ bool boondock_server_startAPMode(bool recovery)
     Serial.printf("  WIFI Password   : %s\n", apPassword);
     Serial.printf("  Setup URL       : http://%s\n\n", apIP.c_str());
 
-    recoveryAP = recovery;
-    recoveryAPIdleSince = millis();
+    recoveryAP.store(recovery);
+    recoveryRadioOwner.store(RecoveryRadioOwner::Idle);
+    recoveryRetryFinishedMs.store(millis());
     // Publish the AP after radio setup. The web task owns both HTTP servers.
     apModeActive.store(true);
     return true;
+}
+
+bool boondock_server_tryBeginRecoveryRetry()
+{
+    if (!apModeActive.load() || !recoveryAP.load() ||
+        millis() - recoveryRetryFinishedMs.load() < kRecoveryRetryIntervalMs)
+        return false;
+
+    auto expected = RecoveryRadioOwner::Idle;
+    if (!recoveryRadioOwner.compare_exchange_strong(expected, RecoveryRadioOwner::Retry))
+        return false;
+
+    // Recheck after claiming ownership: a portal request may just have finished.
+    if (testConnectionInProgress.load() ||
+        millis() - recoveryRetryFinishedMs.load() < kRecoveryRetryIntervalMs)
+    {
+        recoveryRadioOwner.store(RecoveryRadioOwner::Idle);
+        return false;
+    }
+    return true;
+}
+
+void boondock_server_endRecoveryRetry(bool connected)
+{
+    recoveryRetryFinishedMs.store(millis());
+    recoveryRadioOwner.store(connected ? RecoveryRadioOwner::Recovered : RecoveryRadioOwner::Idle);
 }
 
 static void serviceSetupAP()
@@ -911,28 +995,29 @@ static void serviceSetupAP()
         }
     }
 
-    if (!recoveryAP)
+    if (!recoveryAP.load() || recoveryRadioOwner.load() != RecoveryRadioOwner::Recovered)
         return;
 
-    const unsigned long now = millis();
-    if ((apWebServer && apWebServer->busy()) || testConnectionInProgress || WiFi.softAPgetStationNum() > 0)
+    if (!WiFi.isConnected())
     {
-        recoveryAPIdleSince = now;
+        recoveryRetryFinishedMs.store(millis());
+        recoveryRadioOwner.store(RecoveryRadioOwner::Idle);
         return;
     }
-    if (now - recoveryAPIdleSince < kRecoveryAPIdleTimeoutMs)
+    // A saved profile has connected. Do not wait for associated idle clients,
+    // but allow an active HTTP response to finish before stopping the portal.
+    if ((apWebServer && apWebServer->busy()) || testConnectionInProgress.load())
         return;
 
-    // Stop request processing before shutting down the radio.
     if (apWebServer && !apWebServer->stop()) return;
     delete apWebServer;
     apWebServer = nullptr;
-    // An abandoned setup test may still have its temporary station connected.
-    WiFi.disconnect();
-    if (!enterpriseWiFiStop() || !WiFi.mode(WIFI_OFF))
+    // Drop only the AP interface. Keep the saved station and its authentication.
+    if (!WiFi.mode(WIFI_STA))
     {
-        logWarnf("[AP] Could not close the idle WiFi recovery Access Point");
-        recoveryAPIdleSince = now;
+        logWarnf("[AP] Could not close the WiFi recovery Access Point");
+        recoveryRetryFinishedMs.store(millis());
+        recoveryRadioOwner.store(RecoveryRadioOwner::Idle);
         return;
     }
     testConnectionIp = "";
@@ -940,8 +1025,8 @@ static void serviceSetupAP()
     testConnectionMessage = "";
     lastClientActivityMs = 0;
     clientWasActive = false;
-    recoveryAP = false;
-    logInfof("[AP] WiFi recovery Access Point closed; retrying saved networks");
+    recoveryAP.store(false);
+    logInfof("[AP] Saved network connected; WiFi recovery Access Point closed");
     apModeActive.store(false);
 }
 

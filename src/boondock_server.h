@@ -7,6 +7,9 @@ bool boondock_server_startAPMode(bool recovery = false);
 void boondock_server_startMainMode(); // Start main web server when WiFi is connected
 void boondock_server_loop(); // Call this from network_loop() to handle web server requests
 bool boondock_server_isAPModeActive();
+// Claim the recovery radio for a saved-profile attempt; normal setup is excluded.
+bool boondock_server_tryBeginRecoveryRetry();
+void boondock_server_endRecoveryRetry(bool connected);
 bool boondock_server_hasClient(); // Check if any client is currently connected
 unsigned long boondock_server_getLastActivityTime(); // Get last client activity timestamp
 

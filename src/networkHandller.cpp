@@ -1,6 +1,7 @@
 #include <Arduino.h>
 
 #include "networkHandller.h"
+#include "boondock_server.h"
 
 #include <atomic>
 #include "logger.h"
@@ -401,7 +402,8 @@ void networkTask(void *pvParameters)
     {
         esp_task_wdt_reset();
         network_serviceCloudPath();
-        if (!g_networkTaskShutdownRequested)
+        // Do not use a temporary portal-test station or race recovery radio changes.
+        if (!g_networkTaskShutdownRequested && !boondock_server_isAPModeActive())
         {
             const bool handledUpload = handleUploadOne();
             if (!g_networkTaskShutdownRequested && !handledUpload)

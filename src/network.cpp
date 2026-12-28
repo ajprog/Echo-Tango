@@ -1218,7 +1218,8 @@ void network_begin()
 	connectToWiFi();
 }
 
-static bool connectToWiFiInternal(bool forceReconnect);
+enum class WiFiConnectResult : uint8_t { Skipped, Failed, Connected };
+static WiFiConnectResult connectToWiFiInternal(bool forceReconnect, bool recovery = false);
 static bool startRecoveryAP();
 
 void network_loop()
@@ -1394,6 +1395,12 @@ void network_loop()
 	{
 		stopMdnsResponder();
 		firstConnectedInElseMs = 0;
+		if (network_hasAnyWiFiCredentials() && boondock_server_tryBeginRecoveryRetry())
+		{
+			logInfof("[WiFi] Recovery AP: retrying saved networks");
+			const auto result = connectToWiFiInternal(false, true);
+			boondock_server_endRecoveryRetry(result == WiFiConnectResult::Connected);
+		}
 		return;
 	}
 
@@ -1404,13 +1411,12 @@ void network_loop()
 		return;
 	}
 
-	// Enhanced WiFi auto-recovery with exponential backoff
+	// Retry indefinitely; the recovery AP remains available after three failures.
 	static unsigned long lastWiFiReconnectAttemptMs = 0;
 	static uint32_t wifiReconnectAttemptCount = 0;
 	constexpr uint32_t kRecoveryAPFailureCount = 3;
-	constexpr unsigned long kMinWiFiReconnectIntervalMs = 5000;	  // Minimum 5 seconds between attempts
-	constexpr unsigned long kMaxWiFiReconnectIntervalMs = 300000; // Max 5 minutes between attempts
-	constexpr uint32_t kMaxWiFiReconnectAttempts = 20;			  // Max attempts before giving up for a while
+	constexpr unsigned long kMinWiFiReconnectIntervalMs = 5000;
+	constexpr unsigned long kMaxWiFiReconnectIntervalMs = 30000;
 
 	if (!WiFi.isConnected())
 	{
@@ -1421,49 +1427,27 @@ void network_loop()
 			wifiDisconnectLogged = true;
 		}
 
-		// Enhanced auto-recovery with exponential backoff
 		const unsigned long now = millis();
-		unsigned long reconnectInterval = kMinWiFiReconnectIntervalMs;
-
-		// Calculate exponential backoff
-		if (wifiReconnectAttemptCount > 0)
+		const unsigned long reconnectInterval = std::min(kMaxWiFiReconnectIntervalMs,
+			kMinWiFiReconnectIntervalMs * (1UL << wifiReconnectAttemptCount));
+		if (lastWiFiReconnectAttemptMs == 0 || now - lastWiFiReconnectAttemptMs >= reconnectInterval)
 		{
-			reconnectInterval = kMinWiFiReconnectIntervalMs * (1UL << (wifiReconnectAttemptCount < 6 ? wifiReconnectAttemptCount : 6));
-			if (reconnectInterval > kMaxWiFiReconnectIntervalMs)
+			lastWiFiReconnectAttemptMs = now;
+			const auto result = connectToWiFiInternal(false);
+			if (result == WiFiConnectResult::Failed)
 			{
-				reconnectInterval = kMaxWiFiReconnectIntervalMs;
-			}
-		}
-
-		// Attempt reconnect if enough time has passed
-		if (lastWiFiReconnectAttemptMs == 0 || (now - lastWiFiReconnectAttemptMs) >= reconnectInterval)
-		{
-			if (wifiReconnectAttemptCount < kMaxWiFiReconnectAttempts)
-			{
-				logDebugf("[WiFi] Reconnection attempt %u/%u (backoff: %lums)",
-						  wifiReconnectAttemptCount + 1, kMaxWiFiReconnectAttempts, reconnectInterval);
-				lastWiFiReconnectAttemptMs = now;
-				if (connectToWiFiInternal(false))
-				{
+				if (wifiReconnectAttemptCount < kRecoveryAPFailureCount)
 					++wifiReconnectAttemptCount;
-					logDebugf("[WiFi] Reconnection attempt completed (status: %d)", WiFi.status());
-					if (wifiReconnectAttemptCount >= kRecoveryAPFailureCount && startRecoveryAP())
-					{
-						wifiReconnectAttemptCount = 0;
-						lastWiFiReconnectAttemptMs = 0;
-					}
-				}
-			}
-			else
-			{
-				// Too many attempts, wait longer before retrying
-				if ((now - lastWiFiReconnectAttemptMs) >= kMaxWiFiReconnectIntervalMs * 2)
+				if (wifiReconnectAttemptCount >= kRecoveryAPFailureCount && startRecoveryAP())
 				{
-					logDebugf("[WiFi] Resetting reconnection counter after extended wait");
-					// Reset attempt count after extended wait
 					wifiReconnectAttemptCount = 0;
 					lastWiFiReconnectAttemptMs = 0;
 				}
+			}
+			else if (result == WiFiConnectResult::Connected)
+			{
+				wifiReconnectAttemptCount = 0;
+				lastWiFiReconnectAttemptMs = 0;
 			}
 		}
 	}
@@ -3823,25 +3807,26 @@ static bool startRecoveryAP()
 	return boondock_server_startAPMode(true);
 }
 
-static bool connectToWiFiInternal(bool forceReconnect)
+static WiFiConnectResult connectToWiFiInternal(bool forceReconnect, bool recovery)
 {
 	const auto connectMux = stationMutex();
 	if (connectMux == nullptr)
 	{
 		logErrorf("[WiFi] connectToWiFi: mutex create failed");
-		return false;
+		return WiFiConnectResult::Skipped;
 	}
 	ConnectToWiFiMutexGuard lock(connectMux);
 	if (!lock.took)
 	{
 		if (forceReconnect)
 			logDebugf("[WiFi] Reconnect deferred while another connection attempt is active");
-		return false;
+		return WiFiConnectResult::Skipped;
 	}
 
-	if (boondock_server_isAPModeActive() || (!forceReconnect && WiFi.isConnected()))
+	if ((!recovery && boondock_server_isAPModeActive()) ||
+		(!forceReconnect && !recovery && WiFi.isConnected()))
 	{
-		return false;
+		return WiFiConnectResult::Skipped;
 	}
 
 	const bool supervised = esp_task_wdt_status(nullptr) == ESP_OK;
@@ -3854,7 +3839,7 @@ static bool connectToWiFiInternal(bool forceReconnect)
 		if (!enterpriseWiFiStop())
 		{
 			logErrorf("[WiFi] Could not clear Enterprise WiFi state before reconnecting");
-			return true;
+			return WiFiConnectResult::Failed;
 		}
 		WiFi.disconnect(true, true);
 		delay(500);
@@ -3864,10 +3849,25 @@ static bool connectToWiFiInternal(bool forceReconnect)
 		delay(500);
 	}
 
-	// Ensure WiFi is in station mode only (not AP or mixed mode)
-	// This prevents mixed mode when credentials are configured
-	WiFi.mode(WIFI_STA);
+	// Keep the recovery portal running while trying saved station profiles.
+	if (!WiFi.mode(recovery ? WIFI_AP_STA : WIFI_STA))
+	{
+		logWarnf("[WiFi] Could not enable station mode");
+		return WiFiConnectResult::Failed;
+	}
 	network_reinitializeWiFi();
+
+	if (recovery)
+	{
+		// A manual portal test may have left an unsaved station connected.
+		// Disconnect it without disabling the AP interface.
+		WiFi.disconnect(false, true);
+		const unsigned long disconnectStart = millis();
+		while (WiFi.isConnected() && millis() - disconnectStart < 1000)
+			delay(25);
+		if (WiFi.isConnected())
+			return WiFiConnectResult::Failed;
+	}
 
 	EnterpriseWiFiProfile enterprise;
 	const bool hasEnterprise = enterpriseWiFiLoad(enterprise);
@@ -3884,7 +3884,7 @@ static bool connectToWiFiInternal(bool forceReconnect)
 		if (!enterpriseWiFiStop())
 		{
 			logErrorf("[WiFi] Could not clear Enterprise WiFi state");
-			return true;
+			return WiFiConnectResult::Failed;
 		}
 		if (ssid.isEmpty())
 			continue;
@@ -3955,7 +3955,8 @@ static bool connectToWiFiInternal(bool forceReconnect)
 			// Network reconnect tracking is handled in main.cpp maintenance task
 			// Connection success message is logged by WiFi event handler (ARDUINO_EVENT_WIFI_STA_GOT_IP)
 
-			return true;
+			if (connectedToProfile())
+				return WiFiConnectResult::Connected;
 		}
 
 		logDebugf("[WiFi] Connection to SSID: %s failed (status: %d, elapsed: %lums)",
@@ -3967,14 +3968,14 @@ static bool connectToWiFiInternal(bool forceReconnect)
 			if (!enterpriseWiFiStop())
 			{
 				logErrorf("[WiFi] Could not clear Enterprise WiFi after a failed connection");
-				return true;
+				return WiFiConnectResult::Failed;
 			}
 		}
-		WiFi.disconnect(true, true);
+		WiFi.disconnect(!recovery, true);
 	}
 
 	logErrorf("[WiFi] Connection failed - no credentials succeeded");
-	return true;
+	return WiFiConnectResult::Failed;
 }
 
 void connectToWiFi()
@@ -4000,7 +4001,7 @@ void network_reconnectWiFi()
 		return;
 	}
 
-	if (!connectToWiFiInternal(true))
+	if (connectToWiFiInternal(true) == WiFiConnectResult::Skipped)
 		return;
 
 	if (esp_task_wdt_status(nullptr) == ESP_OK)
