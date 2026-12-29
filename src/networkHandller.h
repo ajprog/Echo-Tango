@@ -12,5 +12,6 @@ bool networkHandler_isUploading();
 
 void networkHandler_init();
 void networkHandler_requestShutdown();
+bool networkHandler_shutdownComplete();
 void networkHandler_setUploadPaused(bool paused);
 bool networkHandler_isUploadPaused();

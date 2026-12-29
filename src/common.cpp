@@ -1004,7 +1004,7 @@ void storage_handleRuntimeSdCardFailure()
     {
         logErrorf("[Storage] SD card has been failing for 10 minutes - rebooting device");
         delay(100);
-        ESP.restart();
+        system_restartAfterResponse();
         return;
     }
     
@@ -1107,29 +1107,25 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
         
         while (true)
         {
-            sd_bus::SdFile entry = dir.openNextFile();
-            if (!entry)
+            // Marker retention needs only the path and type. Opening each WAV
+            // forces another lookup in the same directory while holding the SD lock.
+            bool isDir = false;
+            String fname = dir.getNextFileName(&isDir);
+            if (fname.isEmpty())
             {
                 break;
             }
-            
-            if (entry.isDirectory())
+            if (!fname.startsWith("/"))
             {
-                String child = String(entry.name());
-                if (!child.startsWith("/"))
-                {
-                    child = String(dirPath) + "/" + child;
-                }
-                count += cleanupDir(child);
+                fname = dirPath + "/" + fname;
+            }
+
+            if (isDir)
+            {
+                count += cleanupDir(fname);
             }
             else
             {
-                String fname = String(entry.name());
-                if (!fname.startsWith("/"))
-                {
-                    fname = String(dirPath) + "/" + fname;
-                }
-                
                 // Only delete .uploaded marker files (audio files are kept)
                 if (fname.endsWith(".uploaded"))
                 {
@@ -1180,7 +1176,6 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
                 }
             }
             
-            entry.close();
             if (++examined % 32 == 0)
             {
                 esp_task_wdt_reset();

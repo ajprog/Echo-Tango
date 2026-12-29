@@ -126,7 +126,9 @@ extern AppSettings appSettings;
 // System functions
 const char* system_getResetReasonString();  // Reset reason for current boot (e.g. for online event)
 bool system_rebootFromCli();
-// Waits for recorder to finish (or timeout), then restarts. Does not tear down the record task like CLI reboot.
+bool system_rebootPending();
+void system_restartAfterResponse();
+// Allow the current clip to end naturally without starting another split.
 void system_requestGracefulReboot(const char* reason);
 bool system_isUploading();
 int system_getUploadQueueSize();

@@ -855,7 +855,7 @@ static void handleAPWiFiSave()
     // Give NVS time to complete the write operation before rebooting
     // NVS writes are typically fast, but we want to ensure completion
     delay(2000);
-    ESP.restart();
+    system_restartAfterResponse();
 }
 
 static void setupAPWebServer()
@@ -2911,7 +2911,7 @@ static void handleMainAdvancedUpdateFirmware()
         
         // Give time for response to be sent, then reboot
         delay(1000);
-        ESP.restart();
+        system_restartAfterResponse();
         return;
     }
     
@@ -2935,7 +2935,7 @@ static void handleMainAdvancedReboot()
     apiOk(mainWebServer);
     
     delay(1000);
-    ESP.restart();
+    system_restartAfterResponse();
 }
 
 static void handleMainAdvancedSetDefault()
@@ -3108,7 +3108,7 @@ static void handleMainAdvancedSetDefault()
         pushSettingsToCloudBeforeReboot();
         
         delay(1000);
-        ESP.restart();
+        system_restartAfterResponse();
     }
     else
     {
@@ -3147,7 +3147,7 @@ static void handleMainAdvancedFactoryReset()
     apiOk(mainWebServer, doc);
     
     delay(1000);
-    ESP.restart();
+    system_restartAfterResponse();
 }
 
 static void handleMainAdvancedExportSettings()
@@ -3327,7 +3327,7 @@ static void handleMainAdvancedImportSettings()
         pushSettingsToCloudBeforeReboot();
         
         delay(1000);
-        ESP.restart();
+        system_restartAfterResponse();
     }
     else
     {
@@ -3648,7 +3648,7 @@ static void handleMainFirmwareApply()
     doc["message"] = "Update complete, device will reboot";
     apiOk(mainWebServer, doc);
     delay(1000);
-    ESP.restart();
+    system_restartAfterResponse();
 }
 
 // Audio WebSocket sampling and streaming.

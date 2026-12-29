@@ -45,6 +45,10 @@ namespace
     String currentRecordingPath;
     sd_bus::SdFile currentRecordingFile;
     bool isRecording = false;
+    enum class RecorderStop : uint8_t { Running, Drain, Finish, Parked };
+    std::atomic<RecorderStop> stopMode{RecorderStop::Running};
+    const char *stopLabel = "system_reboot";
+    std::atomic<bool> sampleStarting{false};
     bool isSampleRecording = false;
     uint64_t recordingStartMs = 0;
     bool psramNameSuffix = false;
@@ -61,6 +65,9 @@ namespace
     // RecordTask-owned per-clip diagnostics; no extra capture-loop logging.
     struct CaptureTiming
     {
+        uint32_t triggerLag = 0;
+        uint32_t setupMs = 0;
+        bool split = false;
         uint32_t lastReadMs = 0;
         uint32_t maxGapMs = 0;
         uint32_t maxReadMs = 0;
@@ -1102,6 +1109,7 @@ namespace
             return;
         }
 
+        const uint32_t finalizeStarted = millis();
         if (!isEpochValid(recordingStartEpoch))
         {
             recordingStartEpoch = calculateEpochFromMillis(recordingStartMs);
@@ -1376,6 +1384,7 @@ namespace
         summary += ", Path = ";
         summary += finishedRecordingPath;
         logInfof("%s", summary.c_str());
+        const uint32_t finishMs = millis() - finalizeStarted;
 
         // Send record_end event only on silence (not max_duration or other stops)
         if (stopReason != nullptr && strcmp(stopReason, "silence") == 0)
@@ -1399,7 +1408,7 @@ namespace
         }
         
         // Print recording stop event to terminal in JSON format
-        StaticJsonDocument<768> terminalDoc;
+        StaticJsonDocument<1024> terminalDoc;
         terminalDoc["tm"] = getFormattedUtcTime();
         terminalDoc["ty"] = "event";
         terminalDoc["ms"] = "[Record] 🔴 Recording stopped";
@@ -1427,6 +1436,20 @@ namespace
         timing["sd_wait_ms"] = std::max(captureTiming.write.maxWaitMs, captureTiming.flush.maxWaitMs);
         timing["sd_write_ms"] = captureTiming.write.maxIoMs;
         timing["sd_flush_ms"] = captureTiming.flush.maxIoMs;
+        // Extend the existing serial event once per clip, including timeouts.
+        timing["split"] = captureTiming.split;
+        timing["lag_ms"] = captureTiming.triggerLag;
+        timing["setup_ms"] = captureTiming.setupMs;
+        timing["pre_ms"] = currentPreRecordMsApplied;
+        timing["finish_ms"] = finishMs;
+        const bool flushPeak = captureTiming.flush.maxWaitMs > captureTiming.write.maxWaitMs;
+        const auto &stall = flushPeak ? captureTiming.flush : captureTiming.write;
+        timing["sd_wait_for"] = !stall.maxWaitMs ? "none" : (flushPeak ? "flush" : "write");
+        timing["sd_lock_timeout"] = stall.timedOut;
+        timing["sd_owner"] = stall.blocker.task[0] ? stall.blocker.task : "unknown";
+        timing["sd_op"] = stall.blocker.operation;
+        timing["sd_line"] = stall.blocker.line;
+        timing["sd_overlap_ms"] = stall.blocker.overlapMs;
         terminalDoc["mc"] = getDeviceId();
         terminalDoc["si"] = getSessionId();
         String terminalJson;
@@ -1475,6 +1498,7 @@ namespace
 
     void startRecording(float detectedDb, unsigned long detectedAtMs, size_t previousClipSamples = 0)
     {
+        if (system_rebootPending()) return;
         const uint64_t nowMs = recordingUptimeMs();
         const uint64_t triggerMs = nowMs - uint32_t(nowMs - detectedAtMs);
         String message = "[Record] 🔴 Start Audio recording : Audio level = ";
@@ -1493,6 +1517,8 @@ namespace
         // Claim SD ownership before selecting the recording backend.
         // If SD is unavailable or busy, keep this clip in PSRAM.
         captureTiming = CaptureTiming{};
+        captureTiming.triggerLag = uint32_t(nowMs - triggerMs);
+        captureTiming.split = previousClipSamples != 0;
         captureTiming.lastReadMs = millis();
         storage_beginClip();
         const bool usePsram = isRecordingModePsram();
@@ -1672,6 +1698,7 @@ namespace
         }
 
         if (!isRecording) return; // An SD pre-record write may have closed the file.
+        captureTiming.setupMs = uint32_t(recordingUptimeMs() - nowMs);
         recordingStartEpoch = calculateEpochFromMillis(recordingStartMs);
         if (psramRecordingBuffer != nullptr)
         {
@@ -2236,19 +2263,22 @@ void updateCodecGainFromSettings()
     applyCodecGainLevel(level);
 }
 
-void recorder_stopActiveRecording(const char *reason)
+void recorder_requestShutdown(const char *reason, bool drainClip)
 {
-    if (!reason)
+    // Only the winning reboot coordinator publishes a request.
+    if (stopMode.load() == RecorderStop::Running)
     {
-        reason = "manual";
-    }
-
-    if (!isRecording)
-    {
+        stopLabel = reason;
+        stopMode.store(drainClip ? RecorderStop::Drain : RecorderStop::Finish);
         return;
     }
+    RecorderStop expected = RecorderStop::Drain;
+    stopMode.compare_exchange_strong(expected, RecorderStop::Finish);
+}
 
-    finalizeRecording(false, reason);
+bool recorder_shutdownComplete()
+{
+    return stopMode.load() == RecorderStop::Parked;
 }
 
 void startAudioCodec()
@@ -2482,6 +2512,31 @@ void recordTask(void *pvParameters)
 
     while (true)
     {
+        const RecorderStop mode = stopMode.load();
+        if (mode != RecorderStop::Running)
+        {
+            // A CLI sample may already be inside startRecording on SerialTask.
+            if (sampleStarting.load())
+            {
+                esp_task_wdt_reset();
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            if (mode == RecorderStop::Finish || !isRecording || !network_hasAnyWiFiCredentials())
+            {
+                esp_task_wdt_reset();
+                if (isRecording) finalizeRecording(recordedBytes != 0, stopLabel);
+#if defined(ECHO)
+                setPttOut(false);
+#endif
+                stopMode.store(RecorderStop::Parked);
+                for (;;)
+                {
+                    esp_task_wdt_reset();
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
+            }
+        }
         checkRecordingProgress();
         // Recording is independent of upload success or cloud connectivity: with credentials configured,
         // we keep capturing (including SD mode per settings) while files queue in /pending until upload works again.
@@ -2489,6 +2544,7 @@ void recordTask(void *pvParameters)
         // When in AP mode (no credentials), skip recording entirely and just feed watchdog
         if (!network_hasAnyWiFiCredentials())
         {
+            if (isRecording) finalizeRecording(recordedBytes != 0, "wifi_removed");
             // No WiFi credentials - feed watchdog and wait (no recording in AP mode)
             if (++watchdogFeedCounter >= kWatchdogFeedInterval)
             {
@@ -2620,6 +2676,9 @@ String recorder_getCurrentRecordingPath()
 
 bool recorder_startSampleRecording()
 {
+    if (sampleStarting.exchange(true)) return false;
+    struct SampleGuard { ~SampleGuard() { sampleStarting.store(false); } } guard;
+    if (system_rebootPending()) return false;
 #if defined(ECHO)
     if (!mqttLineInRecordingEnabled.load(std::memory_order_relaxed))
     {
@@ -2687,10 +2746,7 @@ void recorder_setLineInRecordingEnabled(bool enabled)
         return;
     }
     logWarnf("[Record] MQTT record_line_in -> %s", enabled ? "enabled" : "disabled");
-    if (!enabled)
-    {
-        recorder_stopActiveRecording("mqtt_record_line_in");
-    }
+    // RecordTask observes the flag and finalizes the clip itself.
 }
 
 bool recorder_isLineInRecordingEnabled()

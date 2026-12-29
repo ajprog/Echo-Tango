@@ -1,4 +1,6 @@
 #include "upload_queue.h"
+#include <esp_arduino_version.h>
+#include <esp_idf_version.h>
 #include "network.h"
 #include "networkHandller.h"
 #include "logger.h"
@@ -1353,7 +1355,69 @@ String uploadQueue_getNextFile(const char* skipFullPath) {
 }
 
 // Internal helper to move file to inbox and return destination path
-static String moveFileToInbox(const char* path) {
+namespace {
+// Both targets use the same SD_MMC backend. VFSImpl::rename checks
+// the source, then vfs_fat_rename calls f_rename directly. FatFs refuses
+// an existing distinct target (FR_EXIST) before registering the new name.
+#if ESP_ARDUINO_VERSION == ESP_ARDUINO_VERSION_VAL(2, 0, 17) && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(4, 4, 7)
+constexpr bool kInboxNativeNoReplace = true;
+#else
+constexpr bool kInboxNativeNoReplace = false;
+#endif
+
+struct InboxTrace
+{
+    sd_bus::PhaseStats check, move;
+    bool checked = false, attempted = false, moved = false;
+
+    static void add(JsonObject j, const sd_bus::PhaseStats &s)
+    {
+        j["locked"] = s.acquired;
+        j["wait_us"] = s.waitUs;
+        j["elapsed_us"] = s.elapsedUs;
+        j["reads"] = s.reads;
+        j["read_sectors"] = s.readSectors;
+        j["read_us"] = s.readUs;
+        j["max_read_us"] = s.maxReadUs;
+        j["writes"] = s.writes;
+        j["write_sectors"] = s.writeSectors;
+        j["write_us"] = s.writeUs;
+        j["max_write_us"] = s.maxWriteUs;
+        j["bounce_calls"] = s.bounceCalls;
+        j["errors"] = s.errors;
+        j["ahead_batches"] = s.aheadBatches;
+        j["ahead_hits"] = s.aheadHits;
+        j["ahead_skips"] = s.aheadSkips;
+        j["ahead_fallbacks"] = s.aheadFallbacks;
+    }
+
+    // Called after both /pending and the SD bus have been released.
+    void report(const char *path) const
+    {
+        if (!checked && !attempted) return;
+        DynamicJsonDocument doc(1024);
+        if (!doc.capacity()) return;
+        doc["tm"] = getFormattedUtcTime();
+        doc["ty"] = "event";
+        doc["ev"] = "rename_diag";
+        doc["ms"] = "[RenameDiag] inbox";
+        doc["mc"] = getDeviceId();
+        doc["si"] = getSessionId();
+        const char *slash = std::strrchr(path, '/');
+        doc["file"] = slash ? slash + 1 : path;
+        doc["moved"] = moved;
+        doc["native_no_replace"] = kInboxNativeNoReplace;
+        if (checked) add(doc.createNestedObject("check"), check);
+        if (attempted) add(doc.createNestedObject("rename"), move);
+        String line;
+        serializeJson(doc, line);
+        if (!doc.overflowed() && line.length() == measureJson(doc))
+            serialWriteJsonAtomic(line);
+    }
+};
+}
+
+static String moveFileToInbox(const char* path, InboxTrace &trace) {
     if (path == nullptr || strlen(path) == 0) {
         return String();
     }
@@ -1362,7 +1426,7 @@ static String moveFileToInbox(const char* path) {
         return String();
     }
     
-    if (!sd_bus::exists(path)) {
+    if (!kInboxNativeNoReplace && !sd_bus::exists(path)) {
         return String();
     }
     
@@ -1393,12 +1457,17 @@ static String moveFileToInbox(const char* path) {
     }
     
     // Never overwrite a different local recording on an archive collision.
-    if (sd_bus::pathStatus(destPath.c_str()) != sd_bus::PathStatus::Missing)
-        return String();
+    if (!kInboxNativeNoReplace) {
+        trace.checked = true;
+        if (sd_bus::pathStatus(destPath.c_str(), &trace.check) != sd_bus::PathStatus::Missing)
+            return String();
+    }
 
     // Move file (rename)
     logDebugf("[UploadQueue] Moving file to inbox: %s -> %s", path, destPath.c_str());
-    if (sd_bus::rename(path, destPath.c_str())) {
+    trace.attempted = true;
+    if (sd_bus::rename(path, destPath.c_str(), &trace.move)) {
+        trace.moved = true;
         logDebugf("[UploadQueue] File moved successfully: %s", destPath.c_str());
         return destPath;
     }
@@ -1415,7 +1484,8 @@ bool uploadQueue_markUploaded(const char* path) {
         logDebugf("[UploadTask] skip reason=mutex_timeout (markUploaded)");
         return false;
     }
-    String destPath = moveFileToInbox(path);
+    InboxTrace trace;
+    String destPath = moveFileToInbox(path, trace);
     const bool ok = !destPath.isEmpty();
     if (ok) {
         char basename[64];
@@ -1424,11 +1494,13 @@ bool uploadQueue_markUploaded(const char* path) {
         if (basename[0] != '\0' && dayDirFromPendingWavPath(path, dayDir, sizeof(dayDir))) {
             if (!uploadList_advancePastBasename(dayDir, basename)) {
                 uploadQueue_unlockPendingDir();
+                trace.report(path);
                 return false;
             }
         }
     }
     uploadQueue_unlockPendingDir();
+    trace.report(path);
     return ok;
 }
 
@@ -1440,7 +1512,8 @@ bool uploadQueue_markUploadedWithRecord(const char* path, const UploadIndexRecor
         logDebugf("[UploadTask] skip reason=mutex_timeout (markUploadedWithRecord)");
         return false;
     }
-    String destPath = moveFileToInbox(path);
+    InboxTrace trace;
+    String destPath = moveFileToInbox(path, trace);
     if (!destPath.isEmpty()) {
         char basename[64];
         copyBasenameFromFullPath(path, basename, sizeof(basename));
@@ -1448,12 +1521,14 @@ bool uploadQueue_markUploadedWithRecord(const char* path, const UploadIndexRecor
         if (basename[0] != '\0' && dayDirFromPendingWavPath(path, dayDir, sizeof(dayDir))) {
             if (!uploadList_advancePastBasename(dayDir, basename)) {
                 uploadQueue_unlockPendingDir();
+                trace.report(path);
                 return false;
             }
         }
     }
     if (destPath.isEmpty()) {
         uploadQueue_unlockPendingDir();
+        trace.report(path);
         return false;
     }
 
@@ -1461,6 +1536,7 @@ bool uploadQueue_markUploadedWithRecord(const char* path, const UploadIndexRecor
     // holding g_pendingDirMutex here blocked the recorder and caused "Failed to lock /pending directory".
     uploadQueue_unlockPendingDir();
     uploadQueue_appendToIndex(destPath.c_str(), record);
+    trace.report(path);
     return true;
 }
 

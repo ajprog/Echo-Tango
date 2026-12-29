@@ -17,7 +17,13 @@
 
 TaskHandle_t networkTaskHandle = nullptr;
 
-volatile bool g_networkTaskShutdownRequested = false;
+static std::atomic<bool> g_networkTaskShutdownRequested{false};
+static std::atomic<bool> networkParked{false};
+
+bool networkHandler_shutdownComplete()
+{
+    return networkParked.load();
+}
 
 namespace {
 
@@ -413,8 +419,13 @@ void networkTask(void *pvParameters)
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    networkTaskHandle = nullptr;
-    vTaskDelete(nullptr);
+    // Keep the handle valid for health monitoring until hardware reset.
+    networkParked.store(true);
+    for (;;)
+    {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
 }
 
 
@@ -426,7 +437,7 @@ void networkHandler_init()
         return;
     }
 
-    g_networkTaskShutdownRequested = false;
+    if (g_networkTaskShutdownRequested.load()) return;
 
     BaseType_t result = xTaskCreatePinnedToCore(
         networkTask,

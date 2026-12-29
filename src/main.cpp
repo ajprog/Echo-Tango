@@ -5,7 +5,10 @@
 #include <SD_MMC.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_attr.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
+#include <atomic>
 #include <cstdio>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -33,6 +36,10 @@
 #include "echo_keypad.h"
 #include "mqtt_task.h"
 #endif
+
+// Retain the last entered runtime shutdown phase across a warm reset.
+RTC_NOINIT_ATTR static volatile uint32_t rebootTrace06b;
+static constexpr uint32_t traceTag06b = 0xB006AD00u;
 
 // Task handles
 TaskHandle_t recordTaskHandle = nullptr;
@@ -190,37 +197,106 @@ void webServerTask(void *pvParameters);
 volatile unsigned long g_lastSettingsChangeMs = 0;
 volatile bool g_pendingConfigMessage = false;
 
-void system_safetyReboot(const char* reason)
+namespace
 {
-    logErrorf("[SafetyReboot] Memory safety reboot triggered: %s", reason);
-    
-    g_healthMetrics.safetyRebootCount++;
-    g_healthMetrics.lastSafetyRebootMs = millis();
-    
-    networkHandler_requestShutdown();
+    // One-way shutdown. The winning caller owns persistence and restart.
+    std::atomic<bool> restarting{false};
+    esp_timer_handle_t rebootDeadline = nullptr;
+    constexpr uint32_t shutdownBudgetMs = 12000;
 
-    if (recordTaskHandle != nullptr)
+    void restartDeadline(void *)
     {
-        vTaskSuspend(recordTaskHandle);
-        recorder_stopActiveRecording("safety_reboot");
-        vTaskDelete(recordTaskHandle);
-        recordTaskHandle = nullptr;
+        // Never wait for a filesystem or serial mutex on this path.
+        rebootTrace06b = traceTag06b | 13u;
+        ESP.restart();
     }
 
-    settings_save();
-    logger_flush();
-    Serial.flush();
-    
-    delay(100);
-    ESP.restart();
+    void restartRuntime(const char *reason, bool saveSettings, bool drainClip)
+    {
+        if (restarting.exchange(true)) return;
+        rebootTrace06b = traceTag06b | 1u;
+        const bool watched = esp_task_wdt_status(nullptr) == ESP_OK;
+        const uint32_t start = millis();
+        const uint32_t drainMs = drainClip ?
+            std::min<uint32_t>(appSettings.audio.maxRecordingMs, 180000u) + 2000u : 0u;
+        const uint32_t budget = drainMs + shutdownBudgetMs;
+        // Reserve three extra seconds for persistence. The timer also covers
+        // a blocked settings save or logger flush after both workers finish.
+        const bool armed = rebootDeadline &&
+            esp_timer_start_once(rebootDeadline, (budget + 3000ULL) * 1000ULL) == ESP_OK;
+        networkHandler_requestShutdown();
+        recorder_requestShutdown(reason, drainClip);
+        rebootTrace06b = traceTag06b | 2u;
+
+        bool forced = !drainClip;
+        while (true)
+        {
+            const bool recordingDone = !recordTaskHandle || recorder_shutdownComplete();
+            const bool networkDone = !networkTaskHandle || networkHandler_shutdownComplete();
+            if (recordingDone && networkDone) break;
+            const uint32_t elapsed = millis() - start;
+            if (!forced && elapsed >= drainMs)
+            {
+                recorder_requestShutdown(reason, false);
+                forced = true;
+            }
+            // An idle recorder must not prolong a stalled network shutdown.
+            if (elapsed >= budget || (recordingDone && elapsed >= shutdownBudgetMs))
+            {
+                rebootTrace06b = traceTag06b | (!recordingDone ? 11u : 12u);
+                ESP.restart();
+                return;
+            }
+            rebootTrace06b = traceTag06b | (recordingDone ? 6u : 4u);
+            if (watched) esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+
+        if (armed)
+        {
+            // Put a short independent ceiling on the last blocking operations.
+            if (drainMs && esp_timer_stop(rebootDeadline) == ESP_OK)
+            {
+                if (esp_timer_start_once(rebootDeadline, 5000000ULL) != ESP_OK)
+                {
+                    restartDeadline(nullptr);
+                    return;
+                }
+            }
+            if (saveSettings)
+            {
+                rebootTrace06b = traceTag06b | 7u;
+                settings_clearDebounce();
+                settings_save();
+            }
+            rebootTrace06b = traceTag06b | 8u;
+            logger_flush();
+            rebootTrace06b = traceTag06b | 9u;
+            cliLog("info", "[RebootDiag] workers stopped");
+            Serial.flush();
+        }
+        rebootTrace06b = traceTag06b | (armed ? 10u : 14u);
+        ESP.restart();
+    }
 }
 
-void performMemoryCleanup()
+bool system_rebootPending()
 {
-    logger_flush();
-    Serial.flush();
-    settings_save();
-    heap_caps_check_integrity_all(true);
+    return restarting.load();
+}
+
+void system_restartAfterResponse()
+{
+    // Web, OTA and factory reset callers already handled persistence.
+    restartRuntime("system_reboot", false, false);
+}
+
+void system_safetyReboot(const char* reason)
+{
+    (void)reason;
+    g_healthMetrics.safetyRebootCount++;
+    g_healthMetrics.lastSafetyRebootMs = millis();
+    restartRuntime("safety_reboot", true, false);
 }
 
 void checkMemorySafety()
@@ -267,7 +343,6 @@ void checkMemorySafety()
     if (shouldReboot)
     {
         emitMemoryRebootSnapshot(reason, heapIntegrity);
-        performMemoryCleanup();
         system_safetyReboot(reason);
     }
 }
@@ -597,6 +672,12 @@ void serialTask(void *pvParameters)
             watchdogFeedCounter = 0;
         }
         
+        if (system_rebootPending())
+        {
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
         settings_processSerial();
 
         /* Feeding watchdog again here after processing serial commands, in case there were multiple commands or a long-running command that could 
@@ -693,82 +774,29 @@ void serialTask(void *pvParameters)
 
 bool system_rebootFromCli()
 {
-    cliLog("info", "Reboot command received");
-    networkHandler_requestShutdown();
-
-    if (recordTaskHandle != nullptr)
-    {
-        vTaskSuspend(recordTaskHandle);
-        recorder_stopActiveRecording("cli_reboot");
-        vTaskDelete(recordTaskHandle);
-        recordTaskHandle = nullptr;
-    }
-
-    if (networkTaskHandle != nullptr)
-    {
-        xTaskAbortDelay(networkTaskHandle);
-        const uint32_t waitStart = millis();
-        while (networkTaskHandle != nullptr && (millis() - waitStart) < 5000)
-        {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-        if (networkTaskHandle != nullptr)
-        {
-            vTaskDelete(networkTaskHandle);
-            networkTaskHandle = nullptr;
-        }
-    }
-
-    settings_save();
-    logger_flush();
-    Serial.flush();
-    
-    delay(100);
-    ESP.restart();
+    restartRuntime("cli_reboot", true, false);
     return true;
 }
 
 void system_requestGracefulReboot(const char* reason)
 {
-    const char* r = (reason != nullptr) ? reason : "graceful";
-    logErrorf("[System] Graceful reboot: %s (waiting for active recording to finish)", r);
     network_clearCloudPathFullRebootDue();
-
-    networkHandler_requestShutdown();
-
-    const unsigned long start = millis();
-    unsigned long maxWait = static_cast<unsigned long>(appSettings.audio.maxRecordingMs) + 120000UL;
-    if (maxWait < 90000UL)
-    {
-        maxWait = 90000UL;
-    }
-    if (maxWait > 45UL * 60UL * 1000UL)
-    {
-        maxWait = 45UL * 60UL * 1000UL;
-    }
-
-    while (recorder_isRecording() && (millis() - start) < maxWait)
-    {
-        esp_task_wdt_reset();
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    if (recorder_isRecording())
-    {
-        logWarnf("[System] Graceful reboot: max wait elapsed, finalizing recording");
-        recorder_stopActiveRecording(r);
-        vTaskDelay(pdMS_TO_TICKS(300));
-    }
-
-    settings_save();
-    logger_flush();
-    Serial.flush();
-    delay(50);
-    ESP.restart();
+    // Use static labels even when the caller supplies a temporary buffer.
+    const char *label = reason && strcmp(reason, "mqtt_reboot") == 0 ? "mqtt_reboot" :
+                        reason && strcmp(reason, "cloud_path_60min") == 0 ? "cloud_path_60min" : "graceful_reboot";
+    restartRuntime(label, true, true);
 }
 
 void setup()
 {
+    const uint32_t previousTrace = rebootTrace06b;
+    rebootTrace06b = 0;
     Serial.begin(115200);
+    esp_timer_create_args_t timerArgs = {};
+    timerArgs.callback = restartDeadline;
+    timerArgs.name = "reboot-limit";
+    if (esp_timer_create(&timerArgs, &rebootDeadline) != ESP_OK)
+        rebootDeadline = nullptr;
     
     delay(200);
     Serial.println("[DIAGNOSTIC] Entered setup()");
@@ -875,7 +903,7 @@ void setup()
     // Always send INIT message in JSON format with reboot reason in message text
     const esp_reset_reason_t reason = esp_reset_reason();
     const char* reasonStr = resetReasonToString(reason);
-    StaticJsonDocument<512> initDoc;
+    StaticJsonDocument<640> initDoc;
     initDoc["tm"] = getFormattedUtcTime(); // Time as first parameter
     initDoc["ty"] = "log";
     initDoc["lv"] = "info";
@@ -886,6 +914,9 @@ void setup()
     initMsg += ")";
     initDoc["ms"] = initMsg;
     initDoc["rr"] = reasonStr;
+    initDoc["previous_cli_stage"] =
+        reason != ESP_RST_POWERON && (previousTrace & 0xffffff00u) == traceTag06b
+            ? unsigned(previousTrace & 255u) : 0u;
     initDoc["fw"] = FIRMWARE;
     addBuildIdentity(initDoc.as<JsonObject>());
     initDoc["mc"] = getDeviceId();
@@ -1149,6 +1180,7 @@ void system_clearPendingConfigMessage()
 // Check if WiFi credentials were just added and start tasks if needed
 void system_checkAndStartTasksIfWiFiConfigured()
 {
+    if (system_rebootPending()) return;
     static bool lastWiFiState = false;
     static bool initialized = false;
     bool currentWiFiState = network_hasAnyWiFiCredentials();
@@ -1214,22 +1246,8 @@ void system_checkAndStartTasksIfWiFiConfigured()
     }
     else if (lastWiFiState && !currentWiFiState)
     {
-        // WiFi credentials were removed - pause recorder and stop upload/maintenance
-        logWarnf("[System] WiFi credentials removed - pausing tasks");
-        
-        // Pause Recorder Task
-        if (recordTaskHandle != nullptr)
-        {
-            eTaskState taskState = eTaskGetState(recordTaskHandle);
-            if (taskState == eRunning || taskState == eReady)
-            {
-                logInfof("[System] Pausing Recorder Task");
-                vTaskSuspend(recordTaskHandle);
-            }
-        }
-        
-        // Note: We don't delete Upload/Maintenance tasks here as they check for WiFi in their loops
-        // They will just idle until WiFi is configured again
+        // RecordTask closes its own active clip before entering AP idle.
+        logInfof("[System] WiFi credentials removed - tasks will idle");
     }
     
     lastWiFiState = currentWiFiState;

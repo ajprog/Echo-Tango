@@ -8,8 +8,9 @@ void startAudioCodec();
 void updateCodecGainFromSettings();
 void recordTask(void *pvParameters);
 
-// Immediately stop any active recording session, ensuring file handles are closed.
-void recorder_stopActiveRecording(const char *reason = "manual");
+// reason must be a static string. Shutdown is irreversible until reset.
+void recorder_requestShutdown(const char *reason, bool drainClip);
+bool recorder_shutdownComplete();
 
 // Clear session cache for /pending exists + day-folder mkdir (call on SD failure/remount paths).
 void recorder_invalidatePendingDirectoryCache();

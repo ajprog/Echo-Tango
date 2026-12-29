@@ -416,6 +416,11 @@ void maintenanceTask(void *pvParameters)
     
     while (true)
     {
+        if (system_rebootPending())
+        {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
         unsigned long now = millis();
         
         storage_service();

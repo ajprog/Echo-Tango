@@ -18,13 +18,15 @@ namespace sd_bus
 {
     void init();
 
-    bool lock(uint32_t timeoutMs = SD_BUS_LOCK_TIMEOUT_MS);
+    bool lock(uint32_t timeoutMs = SD_BUS_LOCK_TIMEOUT_MS,
+              const char *operation = __builtin_FUNCTION(), unsigned line = __builtin_LINE());
     void unlock();
 
     class Guard
     {
     public:
-        explicit Guard(uint32_t timeoutMs = SD_BUS_LOCK_TIMEOUT_MS);
+        explicit Guard(uint32_t timeoutMs = SD_BUS_LOCK_TIMEOUT_MS,
+              const char *operation = __builtin_FUNCTION(), unsigned line = __builtin_LINE());
         ~Guard();
         Guard(const Guard &) = delete;
         Guard &operator=(const Guard &) = delete;
@@ -52,8 +54,20 @@ namespace sd_bus
     };
 
     // Optional per-caller measurements; never log while holding the SD bus.
+    // Longest single owner overlap during the peak wait. No task pointer
+    // survives the handoff. Operation is a compiler-provided static string.
+    struct Blocker
+    {
+        char task[configMAX_TASK_NAME_LEN] = {};
+        const char *operation = "unknown";
+        unsigned line = 0;
+        uint32_t overlapMs = 0;
+    };
+
     struct IoTiming
     {
+        Blocker blocker;
+        bool timedOut = false;
         uint32_t maxWaitMs = 0;
         uint32_t maxIoMs = 0;
     };
@@ -96,13 +110,22 @@ namespace sd_bus
 
     // Unlike exists(), distinguishes a missing file from an I/O or lock failure.
     enum class PathStatus { Present, Missing, Error };
-    PathStatus pathStatus(const char *path);
+    struct PhaseStats
+    {
+        uint32_t waitUs = 0, elapsedUs = 0;
+        uint32_t reads = 0, readSectors = 0, readUs = 0, maxReadUs = 0;
+        uint32_t writes = 0, writeSectors = 0, writeUs = 0, maxWriteUs = 0;
+        uint32_t bounceCalls = 0, errors = 0;
+        uint32_t aheadBatches = 0, aheadHits = 0, aheadSkips = 0, aheadFallbacks = 0;
+        bool acquired = false;
+    };
+    PathStatus pathStatus(const char *path, PhaseStats *stats = nullptr);
 
     bool exists(const char *path);
     bool exists(const String &path);
     bool mkdir(const char *path);
     bool mkdir(const String &path);
-    bool rename(const char *pathFrom, const char *pathTo);
+    bool rename(const char *pathFrom, const char *pathTo, PhaseStats *stats = nullptr);
     bool rename(const String &pathFrom, const String &pathTo);
     bool remove(const char *path);
     bool remove(const String &path);

@@ -3066,7 +3066,7 @@ static void settings_save_task(void *pvParameters)
         }
     }
     
-    settings_save();
+    if (!system_rebootPending()) settings_save();
     vTaskDelete(NULL);
 }
 
@@ -3166,10 +3166,9 @@ bool settings_factoryReset(bool emitCliResponse)
         Serial.println(out);
     }
 
-    logger_flush();
     Serial.flush();
     delay(2000);
-    ESP.restart();
+    system_restartAfterResponse();
     return true;
 }
 
@@ -4439,6 +4438,10 @@ void settings_processSerial()
 
                 // Acquire Serial mutex to prevent interleaving with periodic status messages
                 bool mutexAcquired = acquireSerialMutex();
+                auto releaseForReboot = [&]() {
+                    if (mutexAcquired) releaseSerialMutex();
+                    mutexAcquired = false;
+                };
                 
                 // Helper macro to release mutex before break
                 #define RELEASE_AND_BREAK() do { if (mutexAcquired) { releaseSerialMutex(); mutexAcquired = false; } break; } while(0)
@@ -4740,6 +4743,7 @@ void settings_processSerial()
                                     {
                                         cliOk();
                                         delay(500);
+                                        releaseForReboot();
                                         system_rebootFromCli();
                                         return;
                                     }
@@ -4832,7 +4836,9 @@ void settings_processSerial()
                                 if (doneCmd == "DONE")
                                 {
                                     delay(500);
-                                    ESP.restart();
+                                    releaseForReboot();
+                                    system_restartAfterResponse();
+                                    return;
                                 }
                             }
                             delay(100);
@@ -5040,7 +5046,6 @@ void settings_processSerial()
                     
                     // Flush serial output
                     Serial.flush();
-                    logger_flush();
                     
                     // Wait 2 seconds, checking for early DONE input
                     unsigned long rebootStartMs = millis();
@@ -5071,8 +5076,8 @@ void settings_processSerial()
                                     if (checkInput == "DONE")
                                     {
                                         Serial.flush();
-                                        logger_flush();
                                         delay(100);
+                                        releaseForReboot();
                                         system_rebootFromCli();
                                         return;
                                     }
@@ -5098,8 +5103,8 @@ void settings_processSerial()
                     }
                     
                     Serial.flush();
-                    logger_flush();
                     delay(100);
+                    releaseForReboot();
                     system_rebootFromCli();
                     return; // This will reboot
                 }
@@ -5226,11 +5231,13 @@ void settings_processSerial()
                 else if (cmd == "REBOOT" || cmd == "RESET" || cmd == "RESTART")
                 {
                     cliOk();
+                    releaseForReboot();
                     system_rebootFromCli();
                     return;
                 }
                 else if (cmd == "FACTORYRESET" || cmd == "FACTORY" || cmd == "FACTORY_RESET")
                 {
+                    releaseForReboot();
                     if (!settings_factoryReset(true))
                     {
                         cliError(ERR_HW_ERROR, "cannot open NVS settings namespace");
