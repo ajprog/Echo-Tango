@@ -648,6 +648,56 @@ void webServerTask(void *pvParameters)
     }
 }
 
+// Owned by serialTask. A lost client must not leave continuous output enabled.
+namespace {
+    bool streamLevels = false;
+    uint32_t renewedAt, sampledAt;
+    float levels[10];
+    uint16_t recordingBits, clippingBits;
+    unsigned sampleCount;
+}
+
+void setSerialAudio(bool enabled)
+{
+    if (!streamLevels || !enabled) sampleCount = 0;
+    streamLevels = enabled;
+    renewedAt = millis();
+}
+
+static void pollSerialAudio(uint32_t now)
+{
+    if (!streamLevels) return;
+    if (now - renewedAt >= 30000) {
+        setSerialAudio(false);
+        return;
+    }
+    if (now - sampledAt < 100) return;
+    if (now - sampledAt > 300) sampleCount = 0;
+    sampledAt = now;
+    const auto stats = recorder_getAudioLevelStats();
+    if (!sampleCount) recordingBits = clippingBits = 0;
+    levels[sampleCount] = static_cast<int>(stats.currentDb * 100) / 100.0f;
+    if (recorder_isRecording()) recordingBits |= 1u << sampleCount;
+    if (stats.dynamicRangeUtil >= 100) clippingBits |= 1u << sampleCount;
+    if (++sampleCount < 10) return;
+    sampleCount = 0;
+
+    StaticJsonDocument<512> doc;
+    doc["ty"] = "audio";
+    doc["mc"] = getDeviceId();
+    doc["ath"] = appSettings.audio.audioThreshold;
+    doc["rec"] = recordingBits;
+    doc["clip"] = clippingBits;
+    JsonArray samples = doc.createNestedArray("db");
+    for (float db : levels) samples.add(db);
+    auto mutex = settings_getSerialMutex();
+    if (mutex && xSemaphoreTake(mutex, 0) == pdTRUE) {
+        serializeJson(doc, Serial);
+        Serial.println();
+        xSemaphoreGive(mutex);
+    }
+}
+
 void serialTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -702,6 +752,8 @@ void serialTask(void *pvParameters)
         }
 #endif
         
+        pollSerialAudio(now);
+
         // Check if WiFi credentials are configured before sending periodic messages
         bool hasWiFiCredentials = network_hasAnyWiFiCredentials();
         

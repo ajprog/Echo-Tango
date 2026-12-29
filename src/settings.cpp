@@ -4476,7 +4476,7 @@ void settings_processSerial()
                     cmds.add("summary"); cmds.add("ip");
                     cmds.add("updatesounds");
                     cmds.add("webserver [on/off]"); cmds.add("txpower [1-10]"); cmds.add("mac"); cmds.add("config");
-                    cmds.add("recordings"); cmds.add("audiolevel"); cmds.add("errors");
+                    cmds.add("recordings"); cmds.add("audiolevel"); cmds.add("audio on|off"); cmds.add("errors");
                     cmds.add("settime <time>"); cmds.add("reconnect"); cmds.add("recover");
                     cmds.add("sample"); cmds.add("health ?"); cmds.add("config ?");
                     cmds.add("debug <true|false>"); cmds.add("cd <dir>"); cmds.add("dir");
@@ -5670,6 +5670,18 @@ void settings_processSerial()
                     doc["uploaded"] = stats.uploadedCount;
                     doc["errors"] = stats.errorCount;
                     cliJsonResponse(doc);
+                }
+                else if (cmd == "AUDIO")
+                {
+                    String arg = line.substring(firstSpace + 1);
+                    arg.trim();
+                    arg.toUpperCase();
+                    if (arg == "ON" || arg == "OFF")
+                    {
+                        setSerialAudio(arg == "ON");
+                        cliOk();
+                    }
+                    else cliError(ERR_MISSING_PARAM, "usage: audio on|off");
                 }
                 else if (cmd == "AUDIOLEVEL" || cmd == "AUDIOLEVELS" || cmd == "VU")
                 {

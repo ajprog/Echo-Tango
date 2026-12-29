@@ -137,6 +137,7 @@ void system_notifySettingsChanged();
 void system_clearPendingConfigMessage();
 void system_checkAndStartTasksIfWiFiConfigured(); // Check if WiFi credentials were added and start tasks
 void sendConfigMessage(bool mutexAlreadyHeld = false);
+void setSerialAudio(bool enabled);
 void sendHealthMessage(bool mutexAlreadyHeld = false);
 
 // Mutex timeout metrics

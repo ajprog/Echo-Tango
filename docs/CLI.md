@@ -316,6 +316,19 @@ See `settings.cpp` (`STATUS` handler) for the authoritative field set.
 
 ---
 
+### AUDIO ON / AUDIO OFF
+
+Send `audio on` over USB to start level telemetry without Wi-Fi. Repeat at least
+every 15 seconds to keep it active. Send `audio off` to stop immediately.
+The stream expires 30 seconds after the last request. Both commands acknowledge
+with the usual CLI response.
+
+Each `ty=audio` line carries ten dB readings in `db`, oldest first, sampled
+approximately 100 ms apart. The low ten bits of `rec` and `clip` flag recording
+and clipping for each reading, starting at bit zero. `mc` identifies the device
+and `ath` is the trigger setting (subtract 80 for dB). Busy serial output may
+drop a batch. The stream contains no raw audio.
+
 ### AUDIOLEVEL / AUDIOLEVELS / VU
 **Format**: `audiolevel` or `audiolevels` or `vu`
 
