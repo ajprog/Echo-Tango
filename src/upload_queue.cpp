@@ -977,25 +977,43 @@ static bool retireListRow(const char* list, uint32_t offset, size_t length)
     return ok;
 }
 
-static bool recordingPathUsed(const String &path)
+static bool recordingPathUsed(const String &path, RecordingLookupTiming *timing)
 {
-    return sd_bus::exists(path) || sd_bus::exists("/inbox" + path.substring(8));
+    uint32_t start = micros();
+    const bool pending = sd_bus::exists(path);
+    if (timing)
+    {
+        timing->pendingUs += uint32_t(micros() - start);
+        ++timing->pendingCalls;
+        if (pending) timing->hits |= 1;
+    }
+    if (pending) return true;
+    const String inboxPath = "/inbox" + path.substring(8);
+    start = micros();
+    const bool inbox = sd_bus::exists(inboxPath);
+    if (timing)
+    {
+        timing->inboxUs += uint32_t(micros() - start);
+        ++timing->inboxCalls;
+        if (inbox) timing->hits |= 2;
+    }
+    return inbox;
 }
 
-String pendingRecordingTarget(time_t epoch, uint64_t startMs)
+String pendingRecordingTarget(time_t epoch, uint64_t startMs, RecordingLookupTiming *timing)
 {
     String path = pendingRecordingPath(recordingBasename(epoch, startMs));
     if (path.isEmpty()) return String();
     const String parent = path.substring(0, path.lastIndexOf('/'));
     if (!sd_bus::exists(parent) && !storage_ensureDirectoryPath(parent.c_str())) return String();
-    if (!recordingPathUsed(path)) return path;
+    if (!recordingPathUsed(path, timing)) return path;
 
     // Reboots can repeat uptime. Keep the actual start tick for reconstruction.
     if (isEpochValid(epoch))
         path = pendingRecordingPath(recordingBasename(epoch, startMs, true));
     else
         path = path.substring(0, path.length() - 4) + "_" + getSessionId() + ".wav";
-    return recordingPathUsed(path) ? String() : path;
+    return recordingPathUsed(path, timing) ? String() : path;
 }
 
 // NetworkTask only, holding the pending directory lock. Read at most one

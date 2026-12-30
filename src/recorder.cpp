@@ -1,4 +1,5 @@
 #include "recorder.h"
+#include "pcm_pipe.h"
 
 #include <AudioKitHAL.h>
 #include <ArduinoJson.h>
@@ -42,13 +43,17 @@ static String g_sessionEnsuredPendingDayDir;
 namespace
 {
     AudioKit kit;
+    QueueHandle_t captureEvents = nullptr;
+    const char *codecStage = "not_started";
+    esp_err_t codecResult = ESP_OK;
     String currentRecordingPath;
     sd_bus::SdFile currentRecordingFile;
-    bool isRecording = false;
+    std::atomic<bool> isRecording{false};
     enum class RecorderStop : uint8_t { Running, Drain, Finish, Parked };
     std::atomic<RecorderStop> stopMode{RecorderStop::Running};
     const char *stopLabel = "system_reboot";
-    std::atomic<bool> sampleStarting{false};
+    enum class SampleRequest : uint8_t { Idle, Pending, Starting, Started, Failed };
+    std::atomic<SampleRequest> sampleRequest{SampleRequest::Idle};
     bool isSampleRecording = false;
     uint64_t recordingStartMs = 0;
     bool psramNameSuffix = false;
@@ -65,6 +70,7 @@ namespace
     // RecordTask-owned per-clip diagnostics; no extra capture-loop logging.
     struct CaptureTiming
     {
+        uint32_t timeoutElapsed = 0, timeoutLimit = 0;
         uint32_t triggerLag = 0;
         uint32_t setupMs = 0;
         bool split = false;
@@ -167,6 +173,160 @@ namespace
         MIC_GAIN_21DB,
         MIC_GAIN_24DB};
     bool codecReady = false;
+
+    // AudioCapture is the only I2S reader. RecordTask owns the clip, pre-roll,
+    // filesystem, upload catalog and serial output. Never wait on a full ring.
+    using Pipe = PcmPipe<kMonoBufferSamples>;
+    Pipe pcm;
+    uint32_t slots = 0;
+    bool externalRing = false;
+    TaskHandle_t captureTask = nullptr;
+    std::atomic<bool> captureParked{false};
+    std::atomic<uint32_t> epoch{0}, dropped{0}, dmaOver{0}, dmaError{0},
+        emptyReads{0}, eventFull{0}, highWater{0}, received{0}, skipped{0}, readPeak{0};
+    uint32_t lastEndMs = 0, expectedSample = 0, lastFault = 0, streamEpoch = 0;
+    bool haveSample = false;
+    // An odd generation gates playback. An in-flight read across a boundary
+    // cannot be mistaken for live input. Only RecordTask changes this gate.
+    struct OutputGate {
+        OutputGate() { ++epoch; }
+        ~OutputGate() { ++epoch; }
+    };
+    std::atomic<bool> accepting{false};
+    uint32_t faults = 0, sequence = 0, priorRead = 0;
+    bool afterGate = true;
+
+    void pollI2s(bool report)
+    {
+        QueueHandle_t events = captureEvents;
+        if (!events) return;
+        if (report && uxQueueSpacesAvailable(events) == 0)
+        {
+            // Missing hardware notifications cannot prove continuity.
+            ++eventFull;
+            ++faults;
+        }
+        i2s_event_t event;
+        while (xQueueReceive(events, &event, 0) == pdTRUE)
+        {
+            if (!report) continue;
+            if (event.type == I2S_EVENT_RX_Q_OVF) { ++dmaOver; ++faults; }
+            if (event.type == I2S_EVENT_DMA_ERROR) { ++dmaError; ++faults; }
+        }
+    }
+
+    void captureOne()
+    {
+        const uint32_t generation = epoch.load();
+        const bool enabled = accepting.load() && !(generation & 1);
+        const bool muted = recordingPausedForLiveSession.load() || !mqttLineInRecordingEnabled.load();
+        const uint32_t start = millis();
+        const uint32_t gap = priorRead ? start - priorRead : 0;
+        priorRead = start;
+        const size_t bytes = kit.read(audioBuffer, sizeof(audioBuffer), pdMS_TO_TICKS(150));
+        const uint32_t end = millis(), duration = end - start;
+        const uint32_t beforeFaults = faults;
+        pollI2s(enabled && !afterGate);
+        if (!bytes) vTaskDelay(1); // Also yield on a failed codec while gated.
+        if (!enabled || generation != epoch.load() || !accepting.load())
+        {
+            skipped += bytes / 4;
+            afterGate = true;
+            return;
+        }
+        afterGate = false;
+        if (duration > readPeak.load()) readPeak.store(duration);
+        if (!bytes) { ++emptyReads; return; }
+        if ((bytes % 4) || bytes > sizeof(audioBuffer)) { ++faults; ++dmaError; return; }
+        const uint32_t count = bytes / 4;
+        const uint32_t first = sequence;
+        sequence += count;
+        received.store(sequence);
+        // A block spanning a reported hardware failure is not trustworthy.
+        if (faults != beforeFaults) { dropped += count; return; }
+        Pipe::Block *b = pcm.reserve();
+        if (!b) { dropped += count; return; }
+        splitAudioBufferForRecording(audioBuffer, bytes, b->data, kMonoBufferSamples);
+        b->stamp = {first, end, gap, duration, generation, faults, count, muted};
+        pcm.publish();
+        const uint32_t depth = pcm.depth();
+        if (depth > highWater.load()) highWater.store(depth);
+    }
+
+    void acquirePcm(void *)
+    {
+        for (;;)
+        {
+            const RecorderStop mode = stopMode.load();
+            if (mode == RecorderStop::Parked || mode == RecorderStop::Finish)
+            {
+                captureParked.store(true);
+                for (;;) vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            captureOne();
+        }
+    }
+
+    void pipeReport(bool force = false)
+    {
+        static uint32_t last = 0, previousDrops = 0, previousOver = 0, previousErrors = 0;
+        const uint32_t now = millis();
+        const bool changed = previousDrops != dropped || previousOver != dmaOver || previousErrors != dmaError;
+        if (!force && now-last < (changed ? 1000u : 15000u)) return;
+        last = now;
+        previousDrops = dropped; previousOver = dmaOver; previousErrors = dmaError;
+        StaticJsonDocument<768> d;
+        d["tm"] = getFormattedUtcTime(); d["ty"] = "event"; d["ev"] = "pcm_diag";
+        d["mc"] = getDeviceId(); d["si"] = getSessionId();
+        d["mode"] = !slots ? "unavailable" : captureTask ? "async" : "sync_fallback";
+        d["schema"] = 1;
+        d["codec_stage"] = codecStage;
+        d["codec_result"] = int(codecResult);
+        d["configured_max_ms"] = appSettings.audio.maxRecordingMs;
+        d["capacity_ms"] = uint32_t(slots * kMonoBufferSamples / 8);
+        d["dma_free"] = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        d["writer_stack_free"] = uxTaskGetStackHighWaterMark(nullptr);
+        d["psram"] = externalRing; d["slots"] = slots; d["queued"] = pcm.depth();
+        d["peak_slots"] = highWater.load(); d["samples"] = received.load();
+        d["dropped_samples"] = previousDrops; d["gated_samples"] = skipped.load();
+        d["dma_events"] = captureEvents != nullptr;
+        d["dma_overruns"] = previousOver; d["dma_errors"] = previousErrors;
+        d["event_full"] = eventFull.load(); d["empty"] = emptyReads.load();
+        d["max_read_ms"] = readPeak.load();
+        if (captureTask) d["stack_free"] = uxTaskGetStackHighWaterMark(captureTask);
+        String line;
+        serializeJson(d, line);
+        serialWriteJsonAtomic(line);
+    }
+
+    void beginPipe()
+    {
+        if (slots || !codecReady) return;
+        // At 8 kHz, 512 frames per block: 32.768 s down to 2.048 s.
+        for (uint32_t n = 512; n >= 32; n >>= 1)
+        {
+            const size_t bytes = n * sizeof(Pipe::Block);
+            if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < bytes + 192 * 1024) continue;
+            auto *p = static_cast<Pipe::Block *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (pcm.init(p, n)) { slots = n; externalRing = true; break; }
+        }
+        if (!slots)
+        {
+            auto *p = static_cast<Pipe::Block *>(heap_caps_malloc(4 * sizeof(Pipe::Block),
+                                                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            if (pcm.init(p, 4)) slots = 4;
+        }
+        if (!slots)
+        {
+            // Retain the original input path even under heap pressure.
+            static Pipe::Block emergency;
+            if (pcm.init(&emergency, 1)) slots = 1;
+        }
+        if (slots > 1 && xTaskCreatePinnedToCore(acquirePcm, "AudioCapture", 4096, nullptr,
+                                              4, &captureTask, 1) != pdPASS)
+            captureTask = nullptr; // Single-reader synchronous fallback, explicitly reported.
+    }
+
     uint8_t lastAppliedGainLevel = 255;
 
 #if defined(ECHO)
@@ -419,6 +579,7 @@ namespace
 
     void playMorseBlocking(const MorseRequest& req)
     {
+        OutputGate playbackGate;
         if (!codecReady)
         {
             return;
@@ -610,6 +771,7 @@ namespace
 
     bool playWavFileBlocking(const char* path, int16_t volumeOverride = -1, bool speakerOutput = true)
     {
+        OutputGate playbackGate;
         if (!codecReady || path == nullptr || path[0] == '\0')
         {
             return false;
@@ -763,6 +925,7 @@ namespace
 
     void playBeepBlocking(const BeepRequest& req)
     {
+        OutputGate playbackGate;
         if (!codecReady)
         {
             return;
@@ -1110,6 +1273,13 @@ namespace
         }
 
         const uint32_t finalizeStarted = millis();
+        const size_t stored = recordedBytes / sizeof(int16_t);
+        const size_t target = recordingSampleLimit();
+        const size_t targetShort = stored < target ? target - stored : 0;
+        // Timestamp-derived estimate, not an assertion of lost samples.
+        const int32_t clockDelta = int32_t(uint32_t(lastEndMs - uint32_t(recordingStartMs)) * 8u) - int32_t(stored);
+        RecordingLookupTiming lookup;
+        uint32_t headerMs = 0, closeMs = 0, lockMs = 0, renameMs = 0, catalogMs = 0;
         if (!isEpochValid(recordingStartEpoch))
         {
             recordingStartEpoch = calculateEpochFromMillis(recordingStartMs);
@@ -1152,7 +1322,10 @@ namespace
                 else
                     currentRecordingFile.flush();
             }
+            const uint32_t closeStart = millis();
+            headerMs = closeStart - finalizeStarted;
             currentRecordingFile.close();
+            closeMs = millis() - closeStart;
         }
         if (sdClipFailed)
         {
@@ -1226,10 +1399,16 @@ namespace
                 constexpr uint32_t kRenameRetryDelayMs = 100;
                 for (int attempt = 0; attempt < kRenameLockAttempts && !renameToWavOk; ++attempt)
                 {
-                    if (uploadQueue_lockPendingDir(3000))
+                    const uint32_t lockStart = millis();
+                    const bool locked = uploadQueue_lockPendingDir(3000);
+                    lockMs += uint32_t(millis() - lockStart);
+                    if (locked)
                     {
-                        const String wavPath = pendingRecordingTarget(recordingStartEpoch, recordingStartMs);
-                        if (!wavPath.isEmpty() && sd_bus::rename(finishedRecordingPath, wavPath))
+                        const String wavPath = pendingRecordingTarget(recordingStartEpoch, recordingStartMs, &lookup);
+                        const uint32_t renameStart = millis();
+                        const bool renamed = !wavPath.isEmpty() && sd_bus::rename(finishedRecordingPath, wavPath);
+                        renameMs += uint32_t(millis() - renameStart);
+                        if (renamed)
                         {
                             finishedRecordingPath = wavPath;
                             renameToWavOk = true;
@@ -1278,6 +1457,7 @@ namespace
                     logErrorf("[Record] Failed to lock /pending directory for small-file discard\n");
                 }
             }
+            const uint32_t catalogStart = millis();
             // Clock recovery can append to the same daily catalog as RecordTask.
             const bool saved = !discardedSmallFile && renameToWavOk &&
                                finishedRecordingPath.startsWith("/pending/") && finishedRecordingPath.endsWith(".wav");
@@ -1321,6 +1501,7 @@ namespace
                 logWarnf("[Record] Leaving .tmp on SD (rename failed); not enqueued for upload: %s",
                          finishedRecordingPath.c_str());
             }
+            catalogMs = millis() - catalogStart;
         }
 
 #if defined(ECHO)
@@ -1408,7 +1589,9 @@ namespace
         }
         
         // Print recording stop event to terminal in JSON format
-        StaticJsonDocument<1024> terminalDoc;
+        // Only RecordTask emits record_end. Keep this off its nested finalization stack.
+        static StaticJsonDocument<1536> terminalDoc;
+        terminalDoc.clear();
         terminalDoc["tm"] = getFormattedUtcTime();
         terminalDoc["ty"] = "event";
         terminalDoc["ms"] = "[Record] 🔴 Recording stopped";
@@ -1430,9 +1613,24 @@ namespace
         }
         JsonObject timing = terminalDoc.createNestedObject("capture");
         timing["storage"] = inPsram ? "PSRAM" : "SD";
+        timing["limit_ms"] = uint32_t(target / 8); // 8 kHz mono samples
         timing["gap_ms"] = captureTiming.maxGapMs;
         timing["read_ms"] = captureTiming.maxReadMs;
-        timing["empty_reads"] = captureTiming.emptyReads;
+        timing["empty_reads"] = emptyReads.load() - captureTiming.emptyReads;
+        if (captureTiming.timeoutElapsed)
+        {
+            timing["timeout_elapsed_ms"] = captureTiming.timeoutElapsed;
+            timing["timeout_limit_ms"] = captureTiming.timeoutLimit;
+            timing["timeout_bytes"] = recordedBytes;
+        }
+        timing["pcm_depth"] = pcm.depth();
+        timing["dma_overruns"] = dmaOver.load();
+        timing["dropped_samples"] = dropped.load();
+        timing["writer_lag_ms"] = uint32_t(finalizeStarted - lastEndMs);
+        if (captureTiming.timeoutElapsed || !strcmp(stopReason, "max_duration") ||
+            !strcmp(stopReason, "capture_gap"))
+            timing["target_short_samples"] = uint32_t(targetShort);
+        timing["clock_delta_samples"] = clockDelta;
         timing["sd_wait_ms"] = std::max(captureTiming.write.maxWaitMs, captureTiming.flush.maxWaitMs);
         timing["sd_write_ms"] = captureTiming.write.maxIoMs;
         timing["sd_flush_ms"] = captureTiming.flush.maxIoMs;
@@ -1442,6 +1640,22 @@ namespace
         timing["setup_ms"] = captureTiming.setupMs;
         timing["pre_ms"] = currentPreRecordMsApplied;
         timing["finish_ms"] = finishMs;
+        if (!inPsram)
+        {
+            timing["pending_exists_us"] = lookup.pendingUs;
+            timing["inbox_exists_us"] = lookup.inboxUs;
+            timing["pending_calls"] = lookup.pendingCalls;
+            timing["inbox_calls"] = lookup.inboxCalls;
+            timing["path_hits"] = lookup.hits;
+            timing["pending_lock_ms"] = lockMs;
+            timing["tmp_rename_ms"] = renameMs;
+            timing["header_phase_ms"] = headerMs;
+            timing["close_ms"] = closeMs;
+            timing["catalog_ms"] = catalogMs;
+            timing["sd_wait_total_ms"] = captureTiming.write.totalWaitMs + captureTiming.flush.totalWaitMs;
+            timing["sd_write_total_ms"] = captureTiming.write.totalIoMs;
+            timing["sd_flush_total_ms"] = captureTiming.flush.totalIoMs;
+        }
         const bool flushPeak = captureTiming.flush.maxWaitMs > captureTiming.write.maxWaitMs;
         const auto &stall = flushPeak ? captureTiming.flush : captureTiming.write;
         timing["sd_wait_for"] = !stall.maxWaitMs ? "none" : (flushPeak ? "flush" : "write");
@@ -1474,7 +1688,11 @@ namespace
     {
         if (!isRecording) return;
 
-        const uint64_t elapsed = recordingUptimeMs() - recordingStartMs;
+        // Use the writer's input cursor while draining buffered audio. A slow
+        // filesystem must not expire a clip whose remaining PCM is queued.
+        // If there is no backlog the wall-clock guard still catches a dead codec.
+        const uint32_t elapsed = Pipe::elapsed(uint32_t(recordingStartMs), lastEndMs,
+                                              millis(), pcm.depth() && haveSample);
         const uint32_t limit = psramRecordingBuffer != nullptr
             ? std::min(appSettings.audio.maxRecordingMs, kPsramMaxRecordingMs)
             : appSettings.audio.maxRecordingMs;
@@ -1483,8 +1701,8 @@ namespace
         {
             captureTiming.maxGapMs = std::max(captureTiming.maxGapMs,
                 static_cast<uint32_t>(millis() - captureTiming.lastReadMs));
-            logWarnf("[Record] Capture timeout elapsed_ms=%lu limit_ms=%lu bytes=%zu",
-                     static_cast<unsigned long>(elapsed), static_cast<unsigned long>(limit), recordedBytes);
+            captureTiming.timeoutElapsed = elapsed;
+            captureTiming.timeoutLimit = limit;
             finalizeRecording(recordedBytes != 0, "capture_timeout");
             return;
         }
@@ -1500,7 +1718,7 @@ namespace
     {
         if (system_rebootPending()) return;
         const uint64_t nowMs = recordingUptimeMs();
-        const uint64_t triggerMs = nowMs - uint32_t(nowMs - detectedAtMs);
+        const uint64_t triggerMs = nowMs - std::min<uint64_t>(nowMs, uint32_t(nowMs - detectedAtMs));
         String message = "[Record] 🔴 Start Audio recording : Audio level = ";
         message += String(static_cast<double>(detectedDb), 2);
         message += " dB, Max = ";
@@ -1519,7 +1737,8 @@ namespace
         captureTiming = CaptureTiming{};
         captureTiming.triggerLag = uint32_t(nowMs - triggerMs);
         captureTiming.split = previousClipSamples != 0;
-        captureTiming.lastReadMs = millis();
+        captureTiming.lastReadMs = lastEndMs;
+        captureTiming.emptyReads = emptyReads.load();
         storage_beginClip();
         const bool usePsram = isRecordingModePsram();
         struct ReleaseFailedOpen
@@ -1739,11 +1958,11 @@ namespace
         serialWriteJsonAtomic(terminalJson);
     }
 
-    void monitorAndRecordAudio()
-    {
-
 #if defined(ECHO)
+    void serviceAudioOutput()
+    {
         recorder_applySpeakerSettings();
+
         // Cloud recording playback (MQTT play_cloud / play_transmit): download + output, pause upload/record.
         if (g_cloudPlayQueue != nullptr)
         {
@@ -1956,6 +2175,13 @@ namespace
             }
         }
 
+    }
+#endif
+
+    void monitorAndRecordAudio()
+    {
+#if defined(ECHO)
+        if (stopMode.load() == RecorderStop::Running) serviceAudioOutput();
         // If we are in the inhibit window, drain input and skip sound detection/recording.
         // This prevents startup beeps/WAVs from triggering recordings.
         const uint32_t nowMsInhibit = millis();
@@ -1967,34 +2193,52 @@ namespace
             }
             resetSoundDetection();
             clearPreRecordBuffers();
-            (void)kit.read(audioBuffer, sizeof(audioBuffer), pdMS_TO_TICKS(50));
+            pcm.discard();
+            haveSample = false;
             vTaskDelay(pdMS_TO_TICKS(5));
             return;
         }
 
 #endif
 
-        const bool measureRead = isRecording;
-        const uint32_t readStarted = measureRead ? millis() : 0;
-        if (measureRead)
+        Pipe::Stamp frame;
+        if (!slots) { vTaskDelay(pdMS_TO_TICKS(100)); return; }
+        if (!captureTask && !pcm.depth()) captureOne();
+        if (!pcm.pop(frame, recordingBuffer))
         {
-            captureTiming.maxGapMs = std::max(captureTiming.maxGapMs, readStarted - captureTiming.lastReadMs);
-            captureTiming.lastReadMs = readStarted;
-        }
-        const size_t bytesRead = kit.read(audioBuffer, sizeof(audioBuffer), pdMS_TO_TICKS(200));
-        if (measureRead)
-            captureTiming.maxReadMs = std::max(captureTiming.maxReadMs, static_cast<uint32_t>(millis() - readStarted));
-        if (bytesRead == 0)
-        {
-            if (measureRead) ++captureTiming.emptyReads;
+            vTaskDelay(pdMS_TO_TICKS(4));
             return;
         }
-
-        const size_t monoSamples = splitAudioBufferForRecording(audioBuffer, bytesRead, recordingBuffer, kMonoBufferSamples);
-        if (monoSamples == 0)
+        // A playback boundary invalidates queued input, including a partially read block.
+        if (frame.epoch != epoch.load())
         {
-            if (measureRead) ++captureTiming.emptyReads;
+            skipped += frame.count;
             return;
+        }
+        const bool discontinuity = haveSample &&
+            (frame.first != expectedSample || frame.faults != lastFault || frame.epoch != streamEpoch);
+        if (discontinuity)
+        {
+            if (isRecording)
+                finalizeRecording(recordedBytes != 0, frame.epoch != streamEpoch ? "playback_gap" : "capture_gap");
+            clearPreRecordBuffers();
+            resetSoundDetection();
+#if defined(ECHO)
+            setPttOut(false);
+#endif
+            pipeReport(true);
+        }
+        lastEndMs = frame.endMs;
+        expectedSample = frame.first + frame.count;
+        streamEpoch = frame.epoch;
+        lastFault = frame.faults;
+        haveSample = true;
+        const size_t monoSamples = frame.count;
+        if (isRecording)
+        {
+            captureTiming.maxGapMs = std::max(captureTiming.maxGapMs, frame.gapMs);
+            captureTiming.lastReadMs = frame.endMs;
+            captureTiming.maxReadMs = std::max(captureTiming.maxReadMs, frame.readMs);
         }
 
 #if defined(ECHO)
@@ -2070,7 +2314,7 @@ namespace
         if (utilizationPercent > maxDynamicRangeUtil) maxDynamicRangeUtil = utilizationPercent;
         portEXIT_CRITICAL(&sessionLock);
 
-        const unsigned long now = millis();
+        const uint32_t now = frame.endMs;
         const float thresholdDb = appSettings.audio.audioThreshold - 80;
         const bool isSound = (smoothedDb >= thresholdDb) && (level > 0.0f);
 
@@ -2103,7 +2347,7 @@ namespace
                 }
 #endif
             }
-            pushPreRecordSamples(recordingBuffer, monoSamples);
+            clearPreRecordBuffers();
             return;
         }
 
@@ -2118,10 +2362,30 @@ namespace
                     setPttOut(false);
                 }
             }
-            pushPreRecordSamples(recordingBuffer, monoSamples);
+            clearPreRecordBuffers();
             return;
         }
 #endif
+
+        if (frame.muted)
+        {
+            if (isRecording) finalizeRecording(false, "input_muted");
+            clearPreRecordBuffers();
+            resetSoundDetection();
+            return;
+        }
+        SampleRequest requested = SampleRequest::Pending;
+        if (sampleRequest.compare_exchange_strong(requested, SampleRequest::Starting))
+        {
+            if (isRecording || system_rebootPending()) sampleRequest.store(SampleRequest::Failed);
+            else
+            {
+                isSampleRecording = true;
+                startRecording(smoothedDb, now - uint32_t(monoSamples * 1000 / 8000));
+                if (!isRecording) isSampleRecording = false;
+                sampleRequest.store(isRecording ? SampleRequest::Started : SampleRequest::Failed);
+            }
+        }
 
         if (!isRecording)
         {
@@ -2137,7 +2401,8 @@ namespace
                 pushPreRecordSamples(recordingBuffer, monoSamples);
                 return;
             }
-            startRecording(smoothedDb, now);
+            // This block is appended below, so its first sample is the trigger.
+            startRecording(smoothedDb, now - uint32_t(monoSamples * 1000 / 8000));
             if (!isRecording)
             {
                 pushPreRecordSamples(recordingBuffer, monoSamples);
@@ -2149,7 +2414,7 @@ namespace
         // split sample when startRecording copies the previous clip's tail.
         const size_t limit = recordingSampleLimit();
         const size_t stored = recordedBytes / sizeof(int16_t);
-        const size_t prefix = stored < limit ? std::min(monoSamples, limit - stored) : 0;
+        const size_t prefix = Pipe::prefix(stored, limit, monoSamples);
         if (prefix)
         {
             appendAudioSamples(recordingBuffer, prefix * sizeof(int16_t));
@@ -2291,11 +2556,31 @@ void startAudioCodec()
     codecReady = false;
     lastAppliedGainLevel = 255;
 
+    // AudioKit configures the codec. The application owns the ESP-IDF I2S
+    // driver and its RX diagnostics queue for the lifetime of this boot.
+    cfg.i2s_active = false;
+    codecStage = "codec_init";
     if (!kit.begin(cfg))
     {
+        codecResult = ESP_FAIL;
         return;
     }
-
+    const auto port = static_cast<i2s_port_t>(cfg.i2s_num);
+    auto config = cfg.i2sConfig();
+    auto pins = cfg.i2sPins();
+    QueueHandle_t events = nullptr;
+    codecStage = "i2s_install";
+    codecResult = i2s_driver_install(port, &config, 32, &events);
+    if (codecResult != ESP_OK) return;
+    codecStage = "i2s_pins";
+    codecResult = i2s_set_pin(port, &pins);
+    if (codecResult != ESP_OK)
+    {
+        i2s_driver_uninstall(port);
+        return;
+    }
+    captureEvents = events;
+    codecStage = "ready";
     codecReady = true;
 #if defined(ECHO)
     recorder_applySpeakerSettings();
@@ -2507,6 +2792,10 @@ void recordTask(void *pvParameters)
 {
     (void)pvParameters;
     
+    // Reserve the original history + scratch space before sizing the new queue.
+    if (appSettings.audio.preRecordMs) ensurePreRecordBuffers();
+    beginPipe();
+    pipeReport(true);
     uint32_t watchdogFeedCounter = 0;
     constexpr uint32_t kWatchdogFeedInterval = 20; // Feed every 20 iterations (~20ms)
 
@@ -2515,17 +2804,25 @@ void recordTask(void *pvParameters)
         const RecorderStop mode = stopMode.load();
         if (mode != RecorderStop::Running)
         {
-            // A CLI sample may already be inside startRecording on SerialTask.
-            if (sampleStarting.load())
-            {
-                esp_task_wdt_reset();
-                vTaskDelay(pdMS_TO_TICKS(10));
-                continue;
-            }
+            SampleRequest request = SampleRequest::Pending;
+            sampleRequest.compare_exchange_strong(request, SampleRequest::Failed);
             if (mode == RecorderStop::Finish || !isRecording || !network_hasAnyWiFiCredentials())
             {
                 esp_task_wdt_reset();
+                stopMode.store(RecorderStop::Finish);
+                while (captureTask && !captureParked.load())
+                {
+                    esp_task_wdt_reset();
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+                // Stop at the current clip boundary. Never start a new clip during shutdown.
+                while (isRecording && pcm.depth() && network_hasAnyWiFiCredentials())
+                {
+                    esp_task_wdt_reset();
+                    monitorAndRecordAudio();
+                }
                 if (isRecording) finalizeRecording(recordedBytes != 0, stopLabel);
+                pipeReport(true);
 #if defined(ECHO)
                 setPttOut(false);
 #endif
@@ -2537,6 +2834,7 @@ void recordTask(void *pvParameters)
                 }
             }
         }
+        pipeReport();
         checkRecordingProgress();
         // Recording is independent of upload success or cloud connectivity: with credentials configured,
         // we keep capturing (including SD mode per settings) while files queue in /pending until upload works again.
@@ -2544,6 +2842,14 @@ void recordTask(void *pvParameters)
         // When in AP mode (no credentials), skip recording entirely and just feed watchdog
         if (!network_hasAnyWiFiCredentials())
         {
+            if (accepting.exchange(false))
+            {
+                epoch += 2;
+                pcm.discard();
+                clearPreRecordBuffers();
+                resetSoundDetection();
+                haveSample = false;
+            }
             if (isRecording) finalizeRecording(recordedBytes != 0, "wifi_removed");
             // No WiFi credentials - feed watchdog and wait (no recording in AP mode)
             if (++watchdogFeedCounter >= kWatchdogFeedInterval)
@@ -2555,6 +2861,7 @@ void recordTask(void *pvParameters)
             continue; // Skip monitorAndRecordAudio() - no recording without WiFi credentials
         }
         
+        accepting.store(true);
         // WiFi credentials available - proceed with recording
         monitorAndRecordAudio();
         
@@ -2676,45 +2983,24 @@ String recorder_getCurrentRecordingPath()
 
 bool recorder_startSampleRecording()
 {
-    if (sampleStarting.exchange(true)) return false;
-    struct SampleGuard { ~SampleGuard() { sampleStarting.store(false); } } guard;
-    if (system_rebootPending()) return false;
-#if defined(ECHO)
-    if (!mqttLineInRecordingEnabled.load(std::memory_order_relaxed))
+    // SerialTask requests a clip. It never touches the writer or its files.
+    if (system_rebootPending() || !codecReady || isRecording || !accepting.load() ||
+        recordingPausedForLiveSession.load() || !mqttLineInRecordingEnabled.load()) return false;
+    SampleRequest idle = SampleRequest::Idle;
+    if (!sampleRequest.compare_exchange_strong(idle, SampleRequest::Pending)) return false;
+    const uint32_t start = millis();
+    for (;;)
     {
-        return false;
-    }
-#endif
-
-    if (isRecording)
-    {
-        return false;
-    }
-    
-    if (!ensureStorage())
-    {
-        logErrorf("[Sample] Storage unavailable, cannot start recording");
-        return false;
-    }
-    
-    float detectedDb = currentAudioDb;
-    if (detectedDb < -120.0f)
-    {
-        detectedDb = -50.0f;
-    }
-    
-    const unsigned long now = millis();
-    isSampleRecording = true;
-    startRecording(detectedDb, now);
-    
-    if (isRecording)
-    {
-        return true;
-    }
-    else
-    {
-        isSampleRecording = false;
-        return false;
+        SampleRequest state = sampleRequest.load();
+        if (state == SampleRequest::Started || state == SampleRequest::Failed)
+        {
+            sampleRequest.store(SampleRequest::Idle);
+            return state == SampleRequest::Started;
+        }
+        if (state == SampleRequest::Pending && uint32_t(millis() - start) > 2000 &&
+            sampleRequest.compare_exchange_strong(state, SampleRequest::Idle)) return false;
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 

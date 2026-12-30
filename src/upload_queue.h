@@ -54,7 +54,13 @@ uint8_t *psramPool_take();
 void psramPool_return(uint8_t *ptr);
 
 // Caller holds the pending directory lock when choosing a destination.
-String pendingRecordingTarget(time_t epoch, uint64_t startMs);
+struct RecordingLookupTiming
+{
+    uint32_t pendingUs = 0, inboxUs = 0;
+    uint16_t pendingCalls = 0, inboxCalls = 0;
+    uint8_t hits = 0; // 1 pending, 2 inbox, 3 both across attempts
+};
+String pendingRecordingTarget(time_t epoch, uint64_t startMs, RecordingLookupTiming *timing = nullptr);
 void uploadQueue_correctClock();
 
 // Only uploadable WAVs count as pending. Local-only fallback files get

@@ -68,6 +68,8 @@ namespace sd_bus
     {
         Blocker blocker;
         bool timedOut = false;
+        uint32_t totalWaitMs = 0;
+        uint32_t totalIoMs = 0;
         uint32_t maxWaitMs = 0;
         uint32_t maxIoMs = 0;
     };
@@ -119,7 +121,7 @@ namespace sd_bus
         uint32_t aheadBatches = 0, aheadHits = 0, aheadSkips = 0, aheadFallbacks = 0;
         bool acquired = false;
     };
-    PathStatus pathStatus(const char *path, PhaseStats *stats = nullptr);
+    PathStatus pathStatus(const char *path, PhaseStats *stats = nullptr, size_t *regularSize = nullptr);
 
     bool exists(const char *path);
     bool exists(const String &path);

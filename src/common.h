@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include <ArduinoJson.h>
 #include <SD_MMC.h>
 #include <time.h>
@@ -84,7 +85,7 @@ String getFormattedUtcTime(); // Returns UTC as "HH:MM:SS"
 size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int16_t *destination, size_t destinationSamples);
 #if defined(BOONDOCK_HAS_RECORD_INPUT_CHANNEL)
 /** Live record channel index (0/1 = I2S slot). May differ from NVS until save/sync. */
-extern uint8_t g_effectiveRecordInputChannel;
+extern std::atomic<uint8_t> g_effectiveRecordInputChannel;
 void syncEffectiveRecordInputChannelFromAppSettings();
 #endif
 bool storage_begin(); // Setup only, before tasks start.

@@ -1324,8 +1324,9 @@ static void handleMainRecordingsFolders()
     uint32_t entryCount = 0;
     for (;;)
     {
-        sd_bus::SdFile entry = dir.openNextFile();
-        if (!entry)
+        bool isDir = false;
+        String name = dir.getNextFileName(&isDir);
+        if (name.isEmpty())
         {
             break;
         }
@@ -1333,9 +1334,8 @@ static void handleMainRecordingsFolders()
         {
             recordingsYieldForOtherTasks();
         }
-        if (entry.isDirectory())
+        if (isDir)
         {
-            String name = String(entry.name());
             const int slash = name.lastIndexOf('/');
             if (slash >= 0)
             {
@@ -1346,7 +1346,6 @@ static void handleMainRecordingsFolders()
                 subdirs.push_back(name);
             }
         }
-        entry.close();
     }
     dir.close();
 

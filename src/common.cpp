@@ -27,7 +27,7 @@ int16_t audioBuffer[kAudioBufferSamples];
 int16_t recordingBuffer[kMonoBufferSamples];
 
 #if defined(BOONDOCK_HAS_RECORD_INPUT_CHANNEL)
-uint8_t g_effectiveRecordInputChannel = DEFAULT_AUDIO_RECORD_INPUT_CHANNEL;
+std::atomic<uint8_t> g_effectiveRecordInputChannel{DEFAULT_AUDIO_RECORD_INPUT_CHANNEL};
 #endif
 
 // Helper function to allocate a string (for initialization only)
@@ -638,7 +638,8 @@ size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int
     const size_t framesToCopy = std::min(stereoFrames, destinationSamples);
 
 #if defined(BOONDOCK_HAS_RECORD_INPUT_CHANNEL)
-    const unsigned hwCh = (g_effectiveRecordInputChannel > 1U) ? 1u : static_cast<unsigned>(g_effectiveRecordInputChannel);
+    const unsigned selected = g_effectiveRecordInputChannel.load();
+    const unsigned hwCh = selected > 1 ? 1 : selected;
 #else
     // Echo (and any build without selectable channel): legacy fixed I2S slot (formerly “codec right” channel).
     const unsigned hwCh = 1u;
@@ -1216,42 +1217,23 @@ namespace
         
         while (true)
         {
-            sd_bus::SdFile entry = dir.openNextFile();
-            if (!entry)
+            bool isDir = false;
+            String fname = dir.getNextFileName(&isDir);
+            if (fname.isEmpty()) break;
+            if (!fname.startsWith("/"))
+                fname = String(dirPath) + "/" + fname;
+            if (isDir)
             {
-                break;
-            }
-            
-            if (entry.isDirectory())
-            {
-                String child = String(entry.name());
-                if (!child.startsWith("/"))
-                {
-                    child = String(dirPath) + "/" + child;
-                }
-                count += cleanupCorruptedInDirHelper(child);
+                count += cleanupCorruptedInDirHelper(fname);
             }
             else
             {
-                String fname = String(entry.name());
-                if (!fname.startsWith("/"))
-                {
-                    fname = String(dirPath) + "/" + fname;
-                }
-                
-                // Skip marker files
-                if (fname.endsWith(".uploaded"))
-                {
-                    entry.close();
-                    continue;
-                }
-                
-                // Check for corrupted WAV files (too small to be valid, or missing header)
                 if (fname.endsWith(".wav"))
                 {
-                    size_t fileSize = entry.size();
-                    entry.close();
-                    
+                    // A lock failure or failed stat must never look like an empty WAV.
+                    size_t fileSize = 0;
+                    if (sd_bus::pathStatus(fname.c_str(), nullptr, &fileSize) != sd_bus::PathStatus::Present)
+                        continue;
                     // WAV files should be at least 44 bytes (header) + some data
                     // Files smaller than 100 bytes are likely corrupted or incomplete
                     if (fileSize > 0 && fileSize < 100)
@@ -1283,7 +1265,6 @@ namespace
                 }
             }
             
-            entry.close();
         }
         
         dir.close();
@@ -1584,20 +1565,13 @@ bool storage_deleteOldestFolderIfNeeded()
         
         while (true)
         {
-            sd_bus::SdFile entry = dir.openNextFile();
-            if (!entry)
+            bool isDir = false;
+            String child = dir.getNextFileName(&isDir);
+            if (child.isEmpty()) break;
+            if (!child.startsWith("/"))
+                child = String(dirPath) + "/" + child;
+            if (isDir)
             {
-                break;
-            }
-            
-            if (entry.isDirectory())
-            {
-                String child = String(entry.name());
-                if (!child.startsWith("/"))
-                {
-                    child = String(dirPath) + "/" + child;
-                }
-                
                 // Check if this is a date folder: /inbox/YYYY/MM/DD
                 int y = 0, m = 0, d = 0;
                 if (sscanf(child.c_str(), "/inbox/%d/%d/%d", &y, &m, &d) == 3)
@@ -1621,7 +1595,6 @@ bool storage_deleteOldestFolderIfNeeded()
                 }
             }
             
-            entry.close();
         }
         
         dir.close();
@@ -1650,19 +1623,12 @@ bool storage_deleteOldestFolderIfNeeded()
         bool success = true;
         while (true)
         {
-            sd_bus::SdFile entry = dir.openNextFile();
-            if (!entry)
-            {
-                break;
-            }
-            
-            String entryPath = String(entry.name());
+            bool isDir = false;
+            String entryPath = dir.getNextFileName(&isDir);
+            if (entryPath.isEmpty()) break;
             if (!entryPath.startsWith("/"))
-            {
                 entryPath = String(folderPath) + "/" + entryPath;
-            }
-            
-            if (entry.isDirectory())
+            if (isDir)
             {
                 if (!deleteFolderRecursive(entryPath))
                 {
@@ -1681,7 +1647,6 @@ bool storage_deleteOldestFolderIfNeeded()
                 }
             }
             
-            entry.close();
         }
         
         dir.close();
@@ -1781,47 +1746,29 @@ bool storage_createDayIndexFile(int year, int month, int day)
     size_t uploadedCount = 0;
     bool allUploaded = true;
     
-    while (fileCount < kMaxFilesPerDay)
+    while (true)
     {
-        sd_bus::SdFile entry = dir.openNextFile();
-        if (!entry)
+        bool isDir = false;
+        String fullPath = dir.getNextFileName(&isDir);
+        if (fullPath.isEmpty()) break;
+        if (isDir || !fullPath.endsWith(".wav")) continue;
+        if (!fullPath.startsWith("/")) fullPath = String(folderPath) + "/" + fullPath;
+        const String fname = fullPath.substring(fullPath.lastIndexOf('/') + 1);
+        // Never publish a partial index or mistake a failed lookup for zero bytes.
+        if (fileCount >= kMaxFilesPerDay || fname.isEmpty() ||
+            fname.length() >= sizeof(files[0].filename) ||
+            !sd_bus::exists(fullPath + ".uploaded") ||
+            sd_bus::pathStatus(fullPath.c_str(), nullptr, &files[fileCount].fileSize) != sd_bus::PathStatus::Present)
         {
+            allUploaded = false;
             break;
         }
-        
-        if (!entry.isDirectory())
-        {
-            String fname = String(entry.name());
-            
-            // Only consider .wav files (not .uploaded markers or index files)
-            if (fname.endsWith(".wav"))
-            {
-                // Store file info
-                fname.toCharArray(files[fileCount].filename, sizeof(files[fileCount].filename));
-                files[fileCount].fileSize = entry.size();
-                
-                // Check for .uploaded marker
-                String fullPath = String(folderPath) + "/" + fname;
-                String markerPath = fullPath + ".uploaded";
-                files[fileCount].hasUploadedMarker = sd_bus::exists(markerPath);
-                
-                if (files[fileCount].hasUploadedMarker)
-                {
-                    uploadedCount++;
-                }
-                else
-                {
-                    allUploaded = false;
-                }
-                
-                totalSize += files[fileCount].fileSize;
-                fileCount++;
-            }
-        }
-        
-        entry.close();
+        fname.toCharArray(files[fileCount].filename, sizeof(files[fileCount].filename));
+        files[fileCount].hasUploadedMarker = true;
+        uploadedCount++;
+        totalSize += files[fileCount].fileSize;
+        fileCount++;
     }
-    
     dir.close();
     
     // Only create index if ALL files have been uploaded
@@ -2561,17 +2508,8 @@ void recordings_deleteSummaryForDay(int year, int month, int day)
         sd_bus::SdFile dir = sd_bus::open(dayDir);
         if (dir && dir.isDirectory())
         {
-            bool empty = true;
-            while (true)
-            {
-                sd_bus::SdFile e = dir.openNextFile();
-                if (!e)
-                {
-                    break;
-                }
-                empty = false;
-                e.close();
-            }
+            bool isDir = false;
+            const bool empty = dir.getNextFileName(&isDir).isEmpty();
             dir.close();
             if (empty)
             {
@@ -2616,21 +2554,15 @@ static void pruneRecordingsRecursive(const String &dirPath)
     }
     while (true)
     {
-        sd_bus::SdFile entry = dir.openNextFile();
-        if (!entry)
-        {
-            break;
-        }
-        String child = String(entry.name());
+        bool isDir = false;
+        String child = dir.getNextFileName(&isDir);
+        if (child.isEmpty()) break;
         if (!child.startsWith("/"))
-        {
             child = String(dirPath) + "/" + child;
-        }
-        if (entry.isDirectory())
+        if (isDir)
         {
             pruneRecordingsRecursive(child);
         }
-        entry.close();
         esp_task_wdt_reset();
     }
     dir.close();

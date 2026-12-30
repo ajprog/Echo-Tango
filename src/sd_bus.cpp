@@ -354,6 +354,7 @@ namespace sd_bus
 
         void endWatch(IoTiming &timing, bool active, bool locked, uint32_t waited)
         {
+            timing.totalWaitMs += waited;
             const bool replace = waited > timing.maxWaitMs;
             if (active)
             {
@@ -522,6 +523,7 @@ namespace sd_bus
         if (timing)
         {
             const uint32_t elapsed = millis() - ioStarted;
+            timing->totalIoMs += elapsed;
             if (elapsed > timing->maxIoMs) timing->maxIoMs = elapsed;
         }
     }
@@ -560,6 +562,7 @@ namespace sd_bus
         if (timing)
         {
             const uint32_t elapsed = millis() - ioStarted;
+            timing->totalIoMs += elapsed;
             if (elapsed > timing->maxIoMs) timing->maxIoMs = elapsed;
         }
         return written;
@@ -681,7 +684,7 @@ namespace sd_bus
         return file_.getNextFileName(isDir);
     }
 
-    PathStatus pathStatus(const char *path, PhaseStats *stats)
+    PathStatus pathStatus(const char *path, PhaseStats *stats, size_t *regularSize)
     {
         const uint32_t before = stats ? micros() : 0;
         Guard g;
@@ -700,7 +703,16 @@ namespace sd_bus
         struct stat info = {};
         errno = 0;
         if (::stat(fullPath, &info) == 0)
+        {
+            if (regularSize)
+            {
+                if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
+                    uint64_t(info.st_size) > SIZE_MAX)
+                    return PathStatus::Error;
+                *regularSize = size_t(info.st_size);
+            }
             return PathStatus::Present;
+        }
         return errno == ENOENT ? PathStatus::Missing : PathStatus::Error;
     }
 
